@@ -1,0 +1,4 @@
+streamlit
+coingecko-sdk
+numpy
+pandas
