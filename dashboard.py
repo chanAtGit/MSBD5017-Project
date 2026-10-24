@@ -1,6 +1,16 @@
 import streamlit as st
 import pandas as pd
+import altair as alt
+import plotly.graph_objects as go
+import math
 from data_collection import get_market_chart_info, get_coin_ohlc
+
+def get_chart_upper_lower_bounds(df_values) -> tuple:
+    upper_bound = math.ceil(df_values.max()/1000) * 1000
+    lower_bound = math.trunc(df_values.min()/1000) * 1000
+    if upper_bound - lower_bound <= 1000:
+        return df_values.max(), df_values.min()
+    return upper_bound, lower_bound
 
 st.title("Blockchain-Native AI Research Agent for On-Chain Crypto Quantitative Analysis")
 st.write("Public market data is collected from CoinGecko.")
@@ -34,11 +44,9 @@ if market_chart_data:
     # Convert timestamps and construct DataFrames with Datetime index
     df_prices = pd.DataFrame(prices, columns=["Timestamp", "Price"])
     df_prices["Timestamp"] = pd.to_datetime(df_prices["Timestamp"], unit="ms")
-    df_prices.set_index("Timestamp", inplace=True)
 
     df_market_caps = pd.DataFrame(market_caps, columns=["Timestamp", "Market Cap"])
     df_market_caps["Timestamp"] = pd.to_datetime(df_market_caps["Timestamp"], unit="ms")
-    df_market_caps.set_index("Timestamp", inplace=True)
 
     df_volumes = pd.DataFrame(total_volumes, columns=["Timestamp", "Volume"])
     df_volumes["Timestamp"] = pd.to_datetime(df_volumes["Timestamp"], unit="ms")
@@ -49,11 +57,41 @@ if market_chart_data:
 
     with tab_price:
         st.subheader(f"{selected_crypto_label} Price Chart (Last 10 Days - Hourly)")
-        st.line_chart(df_prices)
+        upper_bound, lower_bound = get_chart_upper_lower_bounds(df_prices['Price'])
+        price_chart = (
+            alt.Chart(df_prices)
+            .mark_line()
+            .encode(
+                x=alt.X("Timestamp:T", title="Timestamp"),
+                y=alt.Y(
+                    "Price:Q",
+                    scale=alt.Scale(domain=[
+                        lower_bound, 
+                        upper_bound
+                        ]),  # Min Y set to 50, Max Y set to 70
+                ),
+            )
+        )
+        st.altair_chart(price_chart, theme="streamlit")
 
     with tab_mcap:
         st.subheader(f"{selected_crypto_label} Market Capitalization Chart (Last 10 Days)")
-        st.line_chart(df_market_caps)
+        upper_bound, lower_bound = get_chart_upper_lower_bounds(df_market_caps['Market Cap'])
+        mcap_chart = (
+            alt.Chart(df_market_caps)
+            .mark_line()
+            .encode(
+                x=alt.X("Timestamp:T", title="Timestamp"),
+                y=alt.Y(
+                    "Market Cap:Q",
+                    scale=alt.Scale(domain=[
+                        lower_bound, 
+                        upper_bound
+                        ]),  # Min Y set to 50, Max Y set to 70
+                ),
+            )
+        )
+        st.altair_chart(mcap_chart, theme="streamlit")
 
     with tab_vol:
         st.subheader(f"{selected_crypto_label} Trading Volume Chart (Last 10 Days)")
@@ -65,7 +103,12 @@ if market_chart_data:
             df_ohlc = pd.DataFrame(ohlc_data, columns=["Timestamp", "Open", "High", "Low", "Close"])
             df_ohlc["Timestamp"] = pd.to_datetime(df_ohlc["Timestamp"], unit="ms")
             df_ohlc.set_index("Timestamp", inplace=True)
-            st.line_chart(df_ohlc)
+            fig = go.Figure(data=go.Candlestick(x=df_ohlc.index,
+                                                open=df_ohlc['Open'],
+                                                high=df_ohlc['High'],
+                                                low=df_ohlc['Low'],
+                                                close=df_ohlc['Close']))
+            st.plotly_chart(fig)
         else:
             st.warning("Could not retrieve OHLC data for the selected asset.")
 else:

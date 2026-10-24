@@ -2,3 +2,4 @@ streamlit
 coingecko-sdk
 numpy
 pandas
+plotly
