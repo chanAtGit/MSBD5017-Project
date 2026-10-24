@@ -4,6 +4,7 @@ import altair as alt
 import plotly.graph_objects as go
 import math
 from data_collection import get_market_chart_info, get_coin_ohlc
+from preprocessing import smooth_data
 
 def get_chart_upper_lower_bounds(df_values) -> tuple:
     upper_bound = math.ceil(df_values.max()/1000) * 1000
@@ -44,9 +45,11 @@ if market_chart_data:
     # Convert timestamps and construct DataFrames with Datetime index
     df_prices = pd.DataFrame(prices, columns=["Timestamp", "Price"])
     df_prices["Timestamp"] = pd.to_datetime(df_prices["Timestamp"], unit="ms")
+    df_prices['Smoothed'] = smooth_data(df_prices["Price"])
 
     df_market_caps = pd.DataFrame(market_caps, columns=["Timestamp", "Market Cap"])
     df_market_caps["Timestamp"] = pd.to_datetime(df_market_caps["Timestamp"], unit="ms")
+    df_market_caps['Smoothed'] = smooth_data(df_market_caps["Market Cap"])
 
     df_volumes = pd.DataFrame(total_volumes, columns=["Timestamp", "Volume"])
     df_volumes["Timestamp"] = pd.to_datetime(df_volumes["Timestamp"], unit="ms")
@@ -58,18 +61,28 @@ if market_chart_data:
     with tab_price:
         st.subheader(f"{selected_crypto_label} Price Chart (Last 10 Days - Hourly)")
         upper_bound, lower_bound = get_chart_upper_lower_bounds(df_prices['Price'])
+
+        # Melt the dataframe into long format
+        df_prices_long = df_prices.melt(
+            id_vars=["Timestamp"],
+            value_vars=["Price", "Smoothed"],
+            var_name="series",
+            value_name="Price_Value",
+        )
+
         price_chart = (
-            alt.Chart(df_prices)
+            alt.Chart(df_prices_long)
             .mark_line()
             .encode(
                 x=alt.X("Timestamp:T", title="Timestamp"),
                 y=alt.Y(
-                    "Price:Q",
+                    "Price_Value:Q",
                     scale=alt.Scale(domain=[
                         lower_bound, 
                         upper_bound
                         ]),  # Min Y set to 50, Max Y set to 70
                 ),
+                color=alt.Color("series:N")
             )
         )
         st.altair_chart(price_chart, theme="streamlit")
@@ -77,18 +90,27 @@ if market_chart_data:
     with tab_mcap:
         st.subheader(f"{selected_crypto_label} Market Capitalization Chart (Last 10 Days)")
         upper_bound, lower_bound = get_chart_upper_lower_bounds(df_market_caps['Market Cap'])
+
+        df_mcap_long = df_market_caps.melt(
+                    id_vars=["Timestamp"],
+                    value_vars=["Market Cap", "Smoothed"],
+                    var_name="series",
+                    value_name="Market_Cap",
+                )
+        
         mcap_chart = (
-            alt.Chart(df_market_caps)
+            alt.Chart(df_mcap_long)
             .mark_line()
             .encode(
                 x=alt.X("Timestamp:T", title="Timestamp"),
                 y=alt.Y(
-                    "Market Cap:Q",
+                    "Market_Cap:Q",
                     scale=alt.Scale(domain=[
                         lower_bound, 
                         upper_bound
-                        ]),  # Min Y set to 50, Max Y set to 70
+                        ]),
                 ),
+                color=alt.Color("series:N")
             )
         )
         st.altair_chart(mcap_chart, theme="streamlit")
