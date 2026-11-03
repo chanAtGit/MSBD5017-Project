@@ -54,4 +54,4 @@ def get_dataframe_with_pipeline(selected_crypto):
     # Step 6: To be continued...
     return df
 
-print(get_dataframe_with_pipeline('ethereum').shape)
+# print(get_dataframe_with_pipeline('ethereum').shape)
