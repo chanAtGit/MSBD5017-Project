@@ -27,7 +27,7 @@ def smooth_data(data, window_length=12, polyorder=2):
 # TODO: Construct Pipeline here
 def get_dataframe_with_pipeline(selected_crypto):
     pass
-   # 1. Raw Prices → 2. SavGol Filter (Denoising) → 3. Log Returns → 4. EWMA (Volatility/Trend)
+   # 1. Raw Prices → 2. Log Returns →  3. SavGol Filter (Denoising) → 4. EWMA (Volatility/Trend)
 
     # Step 1 TODO: Get raw data
     df = get_market_chart_df(selected_crypto)
