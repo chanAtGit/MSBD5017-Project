@@ -3,7 +3,8 @@ import pandas as pd
 import altair as alt
 import plotly.graph_objects as go
 import math
-from data_collection import get_market_chart_info, get_coin_ohlc
+from data_collection import get_coin_ohlc
+from preprocessing import smooth_data, get_market_chart_df
 
 def get_chart_upper_lower_bounds(df_values) -> tuple:
     upper_bound = math.ceil(df_values.max()/1000) * 1000
@@ -32,70 +33,79 @@ st.header(f"Market Analysis: {selected_crypto_label} ({vs_currency.upper()})")
 
 # Fetch data using wrapper functions from data_collection.py
 with st.spinner("Fetching data from CoinGecko..."):
-    market_chart_data = get_market_chart_info(selected_crypto, vs_currency)
+    market_chart_df = get_market_chart_df(selected_crypto, vs_currency)
+    for col in ['prices', 'market_caps']:
+        market_chart_df[f"smoothed_{col}"] = smooth_data(market_chart_df[col])
     ohlc_data = get_coin_ohlc(selected_crypto, vs_currency)
 
 # Process and display charts if market chart info is available
-if market_chart_data:
-    prices = market_chart_data.prices
-    market_caps = market_chart_data.market_caps
-    total_volumes = market_chart_data.total_volumes
-
-    # Convert timestamps and construct DataFrames with Datetime index
-    df_prices = pd.DataFrame(prices, columns=["Timestamp", "Price"])
-    df_prices["Timestamp"] = pd.to_datetime(df_prices["Timestamp"], unit="ms")
-
-    df_market_caps = pd.DataFrame(market_caps, columns=["Timestamp", "Market Cap"])
-    df_market_caps["Timestamp"] = pd.to_datetime(df_market_caps["Timestamp"], unit="ms")
-
-    df_volumes = pd.DataFrame(total_volumes, columns=["Timestamp", "Volume"])
-    df_volumes["Timestamp"] = pd.to_datetime(df_volumes["Timestamp"], unit="ms")
-    df_volumes.set_index("Timestamp", inplace=True)
+if not market_chart_df.empty:
 
     # Organize charts into tabs
     tab_price, tab_mcap, tab_vol, tab_ohlc = st.tabs(["Prices", "Market Cap", "Volume", "OHLC"])
 
     with tab_price:
         st.subheader(f"{selected_crypto_label} Price Chart (Last 10 Days - Hourly)")
-        upper_bound, lower_bound = get_chart_upper_lower_bounds(df_prices['Price'])
+        upper_bound, lower_bound = get_chart_upper_lower_bounds(market_chart_df['prices'])
+
+        df_reset = market_chart_df.reset_index()
+        # Melt the dataframe into long format
+        df_prices_long = df_reset.melt(
+            id_vars=['timestamp'],
+            value_vars=["prices", "smoothed_prices"],
+            var_name="series",
+            value_name="Price_Value",
+        )
+
         price_chart = (
-            alt.Chart(df_prices)
+            alt.Chart(df_prices_long)
             .mark_line()
             .encode(
-                x=alt.X("Timestamp:T", title="Timestamp"),
+                x=alt.X("timestamp:T", title="Timestamp"),
                 y=alt.Y(
-                    "Price:Q",
+                    "Price_Value:Q",
                     scale=alt.Scale(domain=[
                         lower_bound, 
                         upper_bound
                         ]),  # Min Y set to 50, Max Y set to 70
                 ),
+                color=alt.Color("series:N")
             )
         )
         st.altair_chart(price_chart, theme="streamlit")
 
     with tab_mcap:
         st.subheader(f"{selected_crypto_label} Market Capitalization Chart (Last 10 Days)")
-        upper_bound, lower_bound = get_chart_upper_lower_bounds(df_market_caps['Market Cap'])
+        upper_bound, lower_bound = get_chart_upper_lower_bounds(market_chart_df['market_caps'])
+
+        df_reset = market_chart_df.reset_index()
+        df_mcap_long = df_reset.melt(
+                    id_vars=['timestamp'],
+                    value_vars=["market_caps", "smoothed_market_caps"],
+                    var_name="series",
+                    value_name="Market_Cap",
+                )
+        
         mcap_chart = (
-            alt.Chart(df_market_caps)
+            alt.Chart(df_mcap_long)
             .mark_line()
             .encode(
-                x=alt.X("Timestamp:T", title="Timestamp"),
+                x=alt.X("timestamp:T", title="Timestamp"),
                 y=alt.Y(
-                    "Market Cap:Q",
+                    "Market_Cap:Q",
                     scale=alt.Scale(domain=[
                         lower_bound, 
                         upper_bound
-                        ]),  # Min Y set to 50, Max Y set to 70
+                        ]),
                 ),
+                color=alt.Color("series:N")
             )
         )
         st.altair_chart(mcap_chart, theme="streamlit")
 
     with tab_vol:
         st.subheader(f"{selected_crypto_label} Trading Volume Chart (Last 10 Days)")
-        st.bar_chart(df_volumes)
+        st.bar_chart(market_chart_df[['total_volumes']])
 
     with tab_ohlc:
         st.subheader(f"{selected_crypto_label} OHLC Chart (Last 7 Days)")
