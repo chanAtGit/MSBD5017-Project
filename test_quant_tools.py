@@ -376,3 +376,86 @@ def test_oos_predictions_cover_only_test_blocks(market, onchain, config) -> None
     assert len(run.y_true) == n_test
     # Out-of-sample dates must be strictly after the first training window.
     assert run.oos_dates.min() > panel.X.index[config.min_train_size - 1]
+
+
+# --------------------------------------------------------------------------- #
+# 7. Data-limit handling (the CoinGecko demo tier's 365-bar cap)
+# --------------------------------------------------------------------------- #
+def test_short_history_reports_remediation(market) -> None:
+    """365 daily bars vs the default design -> honest Gate B failure with a fix."""
+    short = market.iloc[:365]  # ~300 usable samples, default design needs 345
+    # auto_escalate=False keeps the test offline: escalation is exercised in
+    # test_short_history_escalates_to_longer_frame with a monkeypatched fetcher.
+    result = run_quant_research(short, "bitcoin", config=QuantConfig(), auto_escalate=False)
+    assert result.record["execution_status"] == "insufficient_sample"
+
+    suff = result.record["model_validity"]["sample_sufficiency"]
+    assert suff["status"] == "insufficient"
+    assert suff["n_samples"] < suff["required_samples"]
+    assert suff["max_feasible_folds"] < QuantConfig().n_folds
+    assert suff["remediation"] and "extend the history" in suff["remediation"]
+
+
+def test_fold_reduction_is_opt_in_and_disclosed(market) -> None:
+    """Default stays strict; the opt-in lowers folds only, and says so."""
+    short = market.iloc[:400]
+
+    strict = run_quant_research(short, "bitcoin", config=QuantConfig(), auto_escalate=False)
+    assert strict.record["execution_status"] == "insufficient_sample"
+
+    adaptive = run_quant_research(
+        short, "bitcoin", config=QuantConfig(), allow_fold_reduction=True, auto_escalate=False
+    )
+    assert adaptive.record["execution_status"] == "success"
+
+    design = adaptive.record["model_validity"]["validation_design"]
+    adjustment = design["fold_adjustment"]
+    assert adjustment["requested_n_folds"] == 5
+    assert 2 <= adjustment["adjusted_n_folds"] < 5
+    # Only the fold count moved — the purge/embargo design is untouched.
+    assert adaptive.record["config"]["embargo"] == 5
+    assert adaptive.record["config"]["min_train_size"] == 250
+    assert adaptive.record["config"]["val_size"] == 60
+    assert adaptive.record["config_fingerprint"] == adjustment["adjusted_config_fingerprint"]
+    assert adaptive.record_hash  # record still complete and hashable
+
+
+def test_market_source_and_notes_are_recorded(market) -> None:
+    result = run_quant_research(
+        market,
+        "bitcoin",
+        config=QuantConfig(n_folds=4, min_train_size=200, val_size=50),
+        market_source="binance_daily_klines",
+        data_notes=["escalated to multi-year history"],
+        auto_escalate=False,
+    )
+    assert result.record["data_quality"]["market_source"] == "binance_daily_klines"
+    assert result.record["data_quality"]["data_notes"] == ["escalated to multi-year history"]
+
+
+def test_short_history_escalates_to_longer_frame(market, monkeypatch) -> None:
+    """A clearly short frame triggers one replacement attempt, fully disclosed."""
+    import crypto_quant.quant_tools as qt
+
+    rng = np.random.default_rng(7)
+    n_long = 1200
+    idx = pd.date_range("2022-01-01", periods=n_long, freq="D", tz="UTC").tz_convert(None)
+    ret = 0.02 * rng.standard_normal(n_long)
+    price = 100 * np.exp(np.cumsum(ret))
+    longer = pd.DataFrame(
+        {"prices": price, "market_caps": price * 1e6, "total_volumes": price * 5e4},
+        index=idx,
+    )
+    monkeypatch.setattr(qt, "get_research_market_frame", lambda *a, **k: longer, raising=True)
+
+    short = market.iloc[:365]
+    result = run_quant_research(short, "bitcoin", config=QuantConfig())  # auto_escalate default
+    assert result.record["execution_status"] == "success"
+
+    dq = result.record["data_quality"]
+    # Source inferred from the *escalated* frame's columns (prices-only fixture
+    # shape -> coingecko_market_chart; a real Binance frame has high/low).
+    assert dq["market_source"] == "coingecko_market_chart"
+    assert any("covers 365 bars" in n for n in dq["data_notes"])
+    assert any("escalated to 1200 bars" in n for n in dq["data_notes"])
+    assert result.record["data_cutoff"] == str(idx.max().date())
