@@ -28,9 +28,17 @@ class QuantConfig:
         Number of contiguous out-of-sample test blocks in the walk-forward loop.
     min_train_size:
         Minimum number of supervised samples in the first training window.
+        Default 180: sized for the CoinGecko demo tier, whose 365 daily bars
+        leave exactly 300 usable samples after the 60-day feature warm-up and
+        the 5-day target. 180 keeps the out-of-sample block at 70 bars, above
+        the 60-bar floor required by ``prediction_validity``. On multi-year
+        history the stricter 250 / 60 design is preferable; pass it explicitly.
     val_size:
         Number of samples reserved at the end of each training window for
-        hyper-parameter (ridge alpha) and signal-threshold selection.
+        hyper-parameter (ridge alpha) and signal-threshold selection. Default
+        40 (was 60): on a 300-sample panel a 60-bar validation block leaves too
+        few bars for testing, so the block was trimmed and the loss is disclosed
+        here rather than silently absorbed.
     embargo:
         Number of samples dropped between train / validation / test blocks.
         Must be >= ``horizon`` because the target of a sample at ``t`` is only
@@ -66,8 +74,12 @@ class QuantConfig:
 
     horizon: int = 5
     n_folds: int = 5
-    min_train_size: int = 250
-    val_size: int = 60
+    # Sized so the Gate B requirement (min_train + 2*embargo + val + n_folds*horizon
+    # = 180 + 10 + 40 + 25 = 255) fits the 300 usable samples a 365-day CoinGecko
+    # demo frame yields, while still producing 70 out-of-sample bars (> the 60-bar
+    # floor in prediction_validity). Long histories should use 250 / 60.
+    min_train_size: int = 180
+    val_size: int = 40
     embargo: int = 5
 
     model_type: str = "ridge"
