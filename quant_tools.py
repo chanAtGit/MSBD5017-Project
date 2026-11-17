@@ -31,6 +31,7 @@ import numpy as np
 import pandas as pd
 
 from .config import SUPPORTED_ASSETS, QuantConfig
+from .data_collection import get_research_market_frame
 from .features import Panel, build_dataset, feature_group_map
 from .metrics import (
     diebold_mariano,
@@ -243,6 +244,24 @@ def validate_data(market: pd.DataFrame, panel: Optional[Panel] = None) -> Dict[s
     }
 
 
+def _infer_market_source(frame: pd.DataFrame) -> str:
+    """Best-effort provenance tag for a market frame.
+
+    Collectors may set ``frame.attrs["data_source"]``; when they do not, the
+    column shape is a reliable fingerprint: Binance klines carry ``high``/``low``,
+    the CoinGecko pipeline carries ``prices``/``market_caps``/``total_volumes``.
+    """
+    tagged = getattr(frame, "attrs", {}).get("data_source")
+    if tagged:
+        return str(tagged)
+    cols = {str(c).lower() for c in frame.columns}
+    if {"high", "low"} <= cols:
+        return "binance_daily_klines"
+    if "prices" in cols:
+        return "coingecko_market_chart"
+    return "unknown"
+
+
 # --------------------------------------------------------------------------- #
 # Gate B — sample sufficiency
 # --------------------------------------------------------------------------- #
@@ -254,6 +273,29 @@ def check_sample_sufficiency(panel: Panel, config: QuantConfig) -> Dict[str, Any
     reasons: List[str] = []
     if n < required:
         reasons.append(f"{n} usable samples < required {required}")
+
+    # How many folds would the *available* sample support, keeping min_train,
+    # val_size and embargo untouched? Each fold costs one horizon-sized test
+    # block; this is the number a fold-reduction fallback may lower to.
+    fixed = config.min_train_size + 2 * config.embargo + config.val_size
+    max_feasible_folds = max(int((n - fixed) // config.horizon), 0)
+
+    remediation = None
+    if n < required:
+        if max_feasible_folds >= 2:
+            remediation = (
+                f"reducing n_folds from {config.n_folds} to {max_feasible_folds} fits "
+                f"{n} samples with min_train_size/val_size/embargo untouched; "
+                "call run_quant_research(..., allow_fold_reduction=True) to apply it, "
+                "or extend the history "
+                "(Binance daily klines give multi-year coverage without a key)"
+            )
+        else:
+            remediation = (
+                "no fold count fits this sample: extend the history "
+                "(Binance daily klines give multi-year coverage without a key) "
+                "or lower min_train_size / val_size in a team-reviewed change"
+            )
 
     regime_counts: Dict[str, int] = {}
     try:
@@ -277,6 +319,8 @@ def check_sample_sufficiency(panel: Panel, config: QuantConfig) -> Dict[str, Any
         "status": "pass" if not reasons else "insufficient",
         "n_samples": n,
         "required_samples": required,
+        "max_feasible_folds": max_feasible_folds,
+        "remediation": remediation,
         "n_price_features": int(sum(c.startswith("px_") for c in panel.X.columns)),
         "n_onchain_features": int(sum(c.startswith("oc_") for c in panel.X.columns)),
         "regime_counts": regime_counts,
@@ -677,6 +721,10 @@ def run_quant_research(
     data_version: Optional[str] = None,
     run_id: Optional[str] = None,
     enforce_sample_gate: bool = False,
+    market_source: Optional[str] = None,
+    data_notes: Optional[Sequence[str]] = None,
+    auto_escalate: bool = True,
+    allow_fold_reduction: bool = False,
 ) -> ResearchResult:
     """Run the full quantitative study for one asset.
 
@@ -696,6 +744,32 @@ def run_quant_research(
         If ``True``, an insufficient sample raises instead of returning an
         ``insufficient_sample`` record. The agent's Gate B decision uses the
         record, so the default is ``False``.
+    market_source:
+        Where ``market`` came from (e.g. ``binance_daily_klines`` or
+        ``coingecko_demo_market_chart``). Recorded in ``data_quality`` so the
+        demo-tier history limit is visible in the artefact itself.
+        When ``None``, inferred from the frame via :func:`_infer_market_source`.
+    data_notes:
+        Provenance notes from the acquisition layer (source escalations,
+        caller-supplied frames). Recorded verbatim in ``data_quality``. Notes
+        produced by the automatic escalation below are appended automatically.
+    auto_escalate:
+        When ``True`` (default) and the supplied frame is too short for the
+        requested validation design, try *once* to replace it with multi-year
+        Binance daily data. The default design needs ~300 bars (Gate B 255 plus
+        60 bars of feature warm-up, the horizon and a safety margin), so a
+        365-bar CoinGecko demo frame passes without escalation. The frame is
+        replaced, never mixed, and every step is disclosed in
+        ``data_quality.data_notes``. Set to ``False`` for pure in-memory /
+        synthetic studies (tests, offline demos).
+    allow_fold_reduction:
+        Opt-in escape hatch for short histories. When ``True`` and the sample
+        is still short after escalation, ``n_folds`` is lowered to the largest
+        feasible count instead of returning ``insufficient_sample``.
+        ``min_train_size``, ``val_size`` and ``embargo`` are never touched, and
+        the adjustment is disclosed in
+        ``model_validity.validation_design.fold_adjustment``. Default ``False``:
+        the strict behaviour the team agreed on.
     """
     config = config or QuantConfig()
     started = datetime.now(timezone.utc)
@@ -703,6 +777,45 @@ def run_quant_research(
 
     if asset not in SUPPORTED_ASSETS:
         raise AssertionError(f"Unsupported asset {asset!r}; expected one of {SUPPORTED_ASSETS}")
+
+    # ---- Data-limit escalation (before any gate, so every gate sees ONE frame)
+    # Bars needed *before* feature warm-up eats into them: the fold design
+    # (min_train + 2*embargo + val + 5*folds usable samples) plus the feature
+    # warm-up (60 bars), the horizon and a 10-bar safety margin. With the
+    # default 180/40/5/5 design that is 255 + 5 + 30 + 10 = 300 bars, which a
+    # 365-bar CoinGecko demo frame clears with room to spare.
+    notes: List[str] = [str(n) for n in (data_notes or [])]
+    required_bars = (
+        config.min_train_size
+        + 2 * config.embargo
+        + config.val_size
+        + 5 * config.n_folds
+        + config.horizon
+        + config.vol_window
+        + 10
+    )
+    if auto_escalate and len(market) < required_bars:
+        notes.append(
+            f"initial market frame covers {len(market)} bars "
+            f"(source: {_infer_market_source(market)}); the requested validation "
+            f"design needs ~{required_bars} bars after feature warm-up"
+        )
+        extended = None
+        try:
+            extended = get_research_market_frame(asset, lookback_days=1500, vs_currency="usd")
+        except Exception:  # noqa: BLE001
+            extended = None
+        if extended is not None and len(extended) > len(market):
+            notes.append(
+                f"escalated to {len(extended)} bars from {_infer_market_source(extended)}"
+            )
+            market = extended
+        else:
+            notes.append(
+                "escalation did not yield more history; proceeding with the short "
+                "frame — Gate B will report insufficient_sample"
+            )
+    data_notes = notes
 
     bundle = onchain_bundle or OnchainBundle()
     onchain_frame = None if bundle.empty else bundle.frame
@@ -746,6 +859,10 @@ def run_quant_research(
     record["data_quality"]["onchain"] = onchain_quality(bundle)
     if bundle.notes:
         record["data_quality"]["onchain"]["notes"] = bundle.notes
+    if market_source or notes:
+        record["data_quality"]["market_source"] = str(market_source or _infer_market_source(market))
+    if data_notes:
+        record["data_quality"]["data_notes"] = [str(note) for note in data_notes]
 
     sufficiency = check_sample_sufficiency(panel, config)
     record["model_validity"] = {
@@ -763,6 +880,43 @@ def run_quant_research(
             "note": "penalty and signal threshold selected on validation only; test touched once",
         },
     }
+
+    # ---- Sample-aware fold reduction (opt-in, always disclosed) ------------
+    # Histories shorter than the fold design (e.g. a ~330-bar frame, or a
+    # 365-bar frame once several days are missing) cannot fit the default fold
+    # count. Instead of silently relaxing the validation parameters, lower
+    # *only* the fold count to the largest feasible value and disclose the
+    # adjustment in the record. min_train_size / val_size / embargo are never
+    # touched, so per-fold statistical quality is unchanged.
+    fold_adjustment = None
+    sample_short = any("usable samples" in reason for reason in sufficiency.get("reasons", []))
+    if (
+        sample_short
+        and allow_fold_reduction
+        and sufficiency.get("max_feasible_folds", 0) >= 2
+        and sufficiency["max_feasible_folds"] < config.n_folds
+    ):
+        requested_folds = config.n_folds
+        requested_fingerprint = config.fingerprint()
+        config = config.replace(n_folds=int(sufficiency["max_feasible_folds"]))
+        sufficiency = check_sample_sufficiency(panel, config)
+        fold_adjustment = {
+            "applied": True,
+            "requested_n_folds": requested_folds,
+            "adjusted_n_folds": config.n_folds,
+            "requested_config_fingerprint": requested_fingerprint,
+            "adjusted_config_fingerprint": config.fingerprint(),
+            "note": (
+                "n_folds reduced to fit the available history; min_train_size, "
+                "val_size and embargo are untouched, so the purge/embargo design "
+                "is unchanged."
+            ),
+        }
+        record["config"] = config.to_dict()
+        record["config_fingerprint"] = config.fingerprint()
+        record["model_validity"]["validation_design"]["n_folds"] = config.n_folds
+        record["model_validity"]["validation_design"]["fold_adjustment"] = fold_adjustment
+        record["model_validity"]["sample_sufficiency"] = sufficiency
 
     # ---- Estimation --------------------------------------------------------
     try:
