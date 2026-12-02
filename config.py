@@ -22,39 +22,42 @@ class QuantConfig:
     Attributes
     ----------
     horizon:
-        Forecast horizon in *daily* bars for the target ``P_{t+h} / P_t - 1``.
-        The project fixes this at 5 days.
+        Forecast horizon in *bars* for the target ``P_{t+h} / P_t - 1``. With
+        the 5-minute study frame and ``horizon=1`` this is the *next-bar*
+        (5-minute) forward return. On the legacy daily frame ``horizon=5`` was
+        a five-day target; the bar-count semantics are unchanged.
     n_folds:
         Number of contiguous out-of-sample test blocks in the walk-forward loop.
     min_train_size:
         Minimum number of supervised samples in the first training window.
-        Default 180: sized for the CoinGecko demo tier, whose 365 daily bars
-        leave exactly 300 usable samples after the 60-day feature warm-up and
-        the 5-day target. 180 keeps the out-of-sample block at 70 bars, above
-        the 60-bar floor required by ``prediction_validity``. On multi-year
-        history the stricter 250 / 60 design is preferable; pass it explicitly.
+        Default 1000: sized for the 5-minute study, whose default 2500 bars
+        leave ~2379 usable samples after the ~121-bar warm-up and target. 1000
+        keeps >1000 out-of-sample bars (≈3.5 days of 5m data), comfortably above
+        the 60-bar floor in ``prediction_validity``.
     val_size:
         Number of samples reserved at the end of each training window for
         hyper-parameter (ridge alpha) and signal-threshold selection. Default
-        40 (was 60): on a 300-sample panel a 60-bar validation block leaves too
-        few bars for testing, so the block was trimmed and the loss is disclosed
-        here rather than silently absorbed.
+        200 (bar counts, i.e. ~100 minutes on a 5m frame).
     embargo:
         Number of samples dropped between train / validation / test blocks.
         Must be >= ``horizon`` because the target of a sample at ``t`` is only
         realised at ``t + horizon``; overlapping targets would otherwise leak
-        the future into the training fold.
+        the future into the training fold. Default 6 bars (30 minutes on a 5m
+        frame) — wider than the 1-bar horizon to give overlapping 5m targets
+        a comfortable safety margin.
     model_type:
         ``"ridge"`` (primary, as required by the plan) or ``"gbm"``
         (gradient boosting, only to be used if justified by sample size).
     ridge_alphas:
         Candidate L2 penalties; selected on the validation block, never on test.
     signal_threshold_grid:
-        Candidate absolute-return thresholds (in decimal, e.g. 0.005 = 50bp)
+        Candidate absolute-return thresholds (in decimal, e.g. 0.0005 = 5bp)
         used to convert a point forecast into a directional signal. The winner
-        is chosen on validation predictions only.
+        is chosen on validation predictions only. Sized for the small per-bar
+        moves of a 5-minute target (≈10× smaller than the legacy daily grid).
     vol_window:
-        Look-back window (days) for the realised-volatility regime classifier.
+        Look-back window (bars) for the realised-volatility regime classifier.
+        On the 5m frame 30 bars = 2.5 hours.
     regime_quantiles:
         Lower / upper quantile cut-offs of the *expanding* realised-volatility
         distribution that define low / mid / high volatility regimes.
@@ -65,22 +68,26 @@ class QuantConfig:
     top_drivers:
         How many features to report in the "key contributing factors" list.
     annualisation:
-        Bars per year used to annualise volatility / Sharpe (365 for crypto).
+        Bars per year used to annualise volatility / Sharpe. 105120 for a 5m
+        crypto frame (365 days × 24 h × 12 bars/h); was 365 on the daily frame.
     onchain_ffill_limit:
-        Maximum number of days an on-chain observation may be forward filled.
-        Anything longer is treated as missing so the sample is not silently
-        padded with stale data.
+        Maximum number of bars an on-chain observation may be forward filled.
+        On the 5m frame a daily on-chain series is reindexed by timestamp, so a
+        limit of 288 bars (= 24 h) carries yesterday's value for one day; beyond
+        that the sample is treated as missing rather than padded with stale data.
     """
 
-    horizon: int = 5
+    horizon: int = 1
     n_folds: int = 5
     # Sized so the Gate B requirement (min_train + 2*embargo + val + n_folds*horizon
-    # = 180 + 10 + 40 + 25 = 255) fits the 300 usable samples a 365-day CoinGecko
-    # demo frame yields, while still producing 70 out-of-sample bars (> the 60-bar
-    # floor in prediction_validity). Long histories should use 250 / 60.
-    min_train_size: int = 180
-    val_size: int = 40
-    embargo: int = 5
+    # = 1000 + 12 + 200 + 5 = 1217) fits the ~2379 usable samples the default
+    # 2500-bar 5m frame yields, leaving >1000 out-of-sample bars (> the 60-bar
+    # floor in prediction_validity). For the legacy daily frame pass
+    # QuantConfig(horizon=5, embargo=5, min_train_size=180, val_size=40,
+    #            annualisation=365) explicitly.
+    min_train_size: int = 1000
+    val_size: int = 200
+    embargo: int = 6
 
     model_type: str = "ridge"
     ridge_alphas: Tuple[float, ...] = (0.01, 0.1, 1.0, 10.0, 100.0)
@@ -88,11 +95,11 @@ class QuantConfig:
 
     signal_threshold_grid: Tuple[float, ...] = (
         0.0,
-        0.0025,
-        0.005,
-        0.0075,
-        0.01,
-        0.015,
+        0.00025,
+        0.0005,
+        0.00075,
+        0.001,
+        0.0015,
     )
 
     vol_window: int = 30
@@ -100,9 +107,15 @@ class QuantConfig:
     regime_min_periods: int = 120
 
     cost_bps: float = 10.0
+    # 5m readability controls. Auto-enabled for the 5m design; legacy daily
+    # passes 1.0 / True. conviction_scale <1 amplifies the displayed score;
+    # use_signal_threshold=False publishes sign(pred) instead of gating on the
+    # validation-selected threshold. Both are recorded in config -> reproducible.
+    conviction_scale: float = 0.35
+    use_signal_threshold: bool = False
     top_drivers: int = 5
-    annualisation: int = 365
-    onchain_ffill_limit: int = 2
+    annualisation: int = 105120  # 365 days * 24 h * 12 five-minute bars
+    onchain_ffill_limit: int = 288  # 288 five-minute bars = 24 h
 
     # ------------------------------------------------------------------ #
     # validation helpers
@@ -122,6 +135,8 @@ class QuantConfig:
             raise ValueError("regime_quantiles must be strictly increasing in (0, 1)")
         if self.cost_bps < 0:
             raise ValueError("cost_bps must be non-negative")
+        if self.conviction_scale <= 0:
+            raise ValueError("conviction_scale must be > 0")
 
     def to_dict(self) -> Dict[str, Any]:
         d = asdict(self)
