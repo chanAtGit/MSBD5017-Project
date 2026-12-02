@@ -1,51 +1,70 @@
 from __future__ import annotations
 
-from typing import Optional
+from typing import Callable, Dict, Optional
 
 from .nodes import (
     InterpretFn,
     make_create_audit_node,
-    make_fetch_data_node,
+    make_fetch_market_node,
+    make_fetch_onchain_node,
     make_interpret_node,
     make_run_quant_node,
     make_submit_audit_node,
+    make_summarize_market_node,
+    make_summarize_onchain_node,
     make_validate_data_node,
+    track_completed_step,
 )
+from .planner import make_planner_node
 from .state import AgentState
 from .tools import ToolRegistry
 
 
-def _route(state: AgentState) -> str:
-    return "stop" if state.get("next_action") == "stop" else "continue"
+def _route_action(state: AgentState) -> str:
+    return state.get("next_action", "end")
 
 
-def build_graph(tools: ToolRegistry, interpreter: Optional[InterpretFn] = None):
-    """Build the LangGraph workflow.
+def build_graph(
+    tools: ToolRegistry,
+    interpreter: Optional[InterpretFn] = None,
+    tool_planner: Optional[Callable[[AgentState], Dict]] = None,
+):
+    """Build a goal-driven LangGraph agent with conditional tool routing.
 
-    LangGraph is imported lazily so unit tests for adapters/nodes can run even on
-    machines where project dependencies have not yet been installed.
+    The planner selects a minimal tool sequence from the user's request. Each
+    completed tool returns to the planner, which selects the next remaining step.
+    An optional LLM planner may propose the sequence; its output is allow-listed
+    and dependency-checked before any tool executes.
     """
     try:
         from langgraph.graph import END, START, StateGraph
     except ImportError as exc:
         raise RuntimeError(
-            "LangGraph is not installed. Run `pip install -r requirements.txt` first."
+            "LangGraph is not installed. Run `python3 -m pip install -r requirements.txt` first."
         ) from exc
 
     graph = StateGraph(AgentState)
-    graph.add_node("fetch_data", make_fetch_data_node(tools))
-    graph.add_node("validate_data", make_validate_data_node(tools))
-    graph.add_node("run_quant", make_run_quant_node(tools))
-    graph.add_node("interpret", make_interpret_node(interpreter))
-    graph.add_node("create_audit", make_create_audit_node(tools))
-    graph.add_node("submit_audit", make_submit_audit_node(tools))
+    graph.add_node("planner", make_planner_node(tool_planner))
 
-    graph.add_edge(START, "fetch_data")
-    graph.add_conditional_edges("fetch_data", _route, {"continue": "validate_data", "stop": END})
-    graph.add_conditional_edges("validate_data", _route, {"continue": "run_quant", "stop": END})
-    graph.add_conditional_edges("run_quant", _route, {"continue": "interpret", "stop": END})
-    graph.add_conditional_edges("interpret", _route, {"continue": "create_audit", "stop": END})
-    graph.add_conditional_edges("create_audit", _route, {"continue": "submit_audit", "stop": END})
-    graph.add_edge("submit_audit", END)
+    action_nodes = {
+        "fetch_market_data": make_fetch_market_node(tools),
+        "fetch_onchain_data": make_fetch_onchain_node(tools),
+        "validate_data": make_validate_data_node(tools),
+        "run_quant": make_run_quant_node(tools),
+        "interpret": make_interpret_node(interpreter),
+        "create_audit": make_create_audit_node(tools),
+        "submit_audit": make_submit_audit_node(tools),
+        "summarize_market": make_summarize_market_node(),
+        "summarize_onchain": make_summarize_onchain_node(),
+    }
+    for action, node in action_nodes.items():
+        graph.add_node(action, track_completed_step(action, node))
+
+    graph.add_edge(START, "planner")
+    route_map = {action: action for action in action_nodes}
+    route_map["end"] = END
+    graph.add_conditional_edges("planner", _route_action, route_map)
+    for action in action_nodes:
+        graph.add_edge(action, "planner")
 
     return graph.compile()
