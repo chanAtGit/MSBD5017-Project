@@ -57,6 +57,9 @@ class ToolRegistry:
             asset=asset,
             onchain_bundle=onchain_bundle,
             config=config,
+            market_source=market.attrs.get("market_source"),
+            data_notes=market.attrs.get("data_notes") or None,
+            auto_escalate=False,
         )
 
     def create_audit_record(self, research_record: Dict[str, Any], interpretation: Dict[str, Any]) -> Dict[str, Any]:
