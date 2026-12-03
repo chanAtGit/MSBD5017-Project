@@ -28,13 +28,29 @@ from typing import Dict, List, Optional
 import numpy as np
 import pandas as pd
 
-from .data_collection import (
-    ONCHAIN_TOKENS,
-    PROJECT_ROOT,
-    get_pool_ohlcv,
-    get_pool_trades,
-    get_token_pools,
-)
+# Soft dependency on the on-chain API helpers. The data team's acquisition
+# layer may only ship the CoinGecko SDK wrappers (no ONCHAIN_TOKENS / DEX pool
+# helpers or PROJECT_ROOT). Those are optional: the CSV provider and the
+# price-only baseline work fine without them, so degrade to empty/graceful
+# defaults instead of failing at import time.
+try:
+    from .data_collection import (
+        ONCHAIN_TOKENS,
+        PROJECT_ROOT,
+        get_pool_ohlcv,
+        get_pool_trades,
+        get_token_pools,
+    )
+    _ONCHAIN_API_AVAILABLE = True
+except ImportError:  # pragma: no cover - depends on the teammate's data module
+    ONCHAIN_TOKENS = {}
+    PROJECT_ROOT = Path(__file__).resolve().parents[1]
+    _ONCHAIN_API_AVAILABLE = False
+
+    def _unavailable(*args, **kwargs):
+        return None
+
+    get_pool_ohlcv = get_pool_trades = get_token_pools = _unavailable
 
 CANONICAL_COLUMNS = (
     "exchange_netflow",
