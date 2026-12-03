@@ -31,7 +31,19 @@ import numpy as np
 import pandas as pd
 
 from .config import SUPPORTED_ASSETS, QuantConfig
-from .data_collection import get_research_market_frame
+
+# Optional data-source escalation. The data team's acquisition layer may only
+# ship CoinGecko SDK wrappers (no Binance fetchers). The quant tools still work
+# on a caller-supplied frame, so keep these imports soft.
+try:
+    from .data_collection import get_research_5m_frame
+except ImportError:  # pragma: no cover - depends on the teammate's data module
+    get_research_5m_frame = None
+try:
+    from .data_collection import get_research_market_frame
+except ImportError:  # pragma: no cover - depends on the teammate's data module
+    get_research_market_frame = None
+
 from .features import Panel, build_dataset, feature_group_map
 from .metrics import (
     diebold_mariano,
@@ -268,7 +280,15 @@ def _infer_market_source(frame: pd.DataFrame) -> str:
 def check_sample_sufficiency(panel: Panel, config: QuantConfig) -> Dict[str, Any]:
     """Is there enough history for training + OOS + regime analysis? (§1.2.3 Gate B)"""
     n = len(panel.X)
-    required = config.min_train_size + 2 * config.embargo + config.val_size + 5 * config.n_folds
+    # Each fold costs one horizon-sized out-of-sample test block. Use the
+    # configured horizon (1 bar on the 5m study, 5 on the legacy daily frame)
+    # rather than a hard-coded 5 — they coincided only on the daily study.
+    required = (
+        config.min_train_size
+        + 2 * config.embargo
+        + config.val_size
+        + config.n_folds * config.horizon
+    )
 
     reasons: List[str] = []
     if n < required:
@@ -494,9 +514,16 @@ def evaluate_model(run: ModelRun, config: QuantConfig) -> Dict[str, Any]:
     )
 
     pred_series = pd.Series(run.oos_pred[primary], index=run.oos_dates)
-    signal = infer_signal(pred_series, threshold_info["threshold"])
+    if config.use_signal_threshold:
+        signal = infer_signal(pred_series, threshold_info["threshold"])
+        signal_rule = "validation_threshold_gated"
+    else:
+        signal = infer_signal(pred_series, 0.0)  # strict sign(pred); NaN stays NaN
+        signal_rule = "raw_forecast_direction"
     daily_vol = run.panel.meta_full["ewma_vol"].reindex(run.oos_dates).ffill()
-    conviction = conviction_score(pred_series, daily_vol, horizon=config.horizon)
+    conviction = conviction_score(
+        pred_series, daily_vol, horizon=config.horizon, scale=config.conviction_scale
+    )
 
     returns = _daily_returns_on(run)
     strategy = backtest(returns, signal, horizon=config.horizon, cost_bps=config.cost_bps, annualisation=config.annualisation)
@@ -510,7 +537,7 @@ def evaluate_model(run: ModelRun, config: QuantConfig) -> Dict[str, Any]:
         "incremental": incremental,
         "regime_table": regime_table,
         "incremental_by_regime": incremental_regime,
-        "signal": {**threshold_info, "stats": signal_stats},
+        "signal": {**threshold_info, "rule_applied": signal_rule, "stats": signal_stats},
         "strategy": {"strategy": strategy, "buy_and_hold": benchmark},
     }
 
@@ -611,13 +638,20 @@ def predict_latest(
         pd.Series([prediction], index=x_last.index),
         daily_vol_series,
         horizon=config.horizon,
+        scale=config.conviction_scale,
     )
     conv_value = float(conviction.iloc[0]) if np.isfinite(conviction.iloc[0]) else 0.0
 
     threshold = 0.0
     if evaluation and "signal" in evaluation:
         threshold = float(evaluation["signal"].get("threshold") or 0.0)
-    signal_value = int(infer_signal(pd.Series([prediction], index=x_last.index), threshold).iloc[0])
+    one_pred = pd.Series([prediction], index=x_last.index)
+    if config.use_signal_threshold:
+        signal_value = int(infer_signal(one_pred, threshold).iloc[0])
+        signal_rule = "validation_threshold_gated"
+    else:
+        signal_value = int(infer_signal(one_pred, 0.0).iloc[0])
+        signal_rule = "raw_forecast_direction"
 
     drivers = _top_drivers(final, x_last, panel, config)
     risk = risk_indicators(panel.meta_full["price"].dropna())
@@ -626,13 +660,16 @@ def predict_latest(
         "prediction_timestamp": pd.Timestamp(x_last.index[-1]).isoformat(),
         "expected_return": prediction,
         "expected_return_bps": prediction * 1e4,
-        "horizon_days": config.horizon,
+        "horizon_bars": config.horizon,
+        "horizon_days": config.horizon,  # deprecated alias: value is bar count, not days
         "direction": "up" if prediction > 0 else ("down" if prediction < 0 else "flat"),
         "raw_signal": int(np.sign(prediction)),
         "signal": signal_value,
+        "signal_rule": signal_rule,
         "signal_threshold": threshold,
         "signal_suppressed_by_threshold": bool(int(np.sign(prediction)) != signal_value),
         "conviction": conv_value,
+        "conviction_scale": config.conviction_scale,
         "uncertainty": {
             "method": "out_of_sample_residual_std",
             "residual_std": sigma,
@@ -780,16 +817,17 @@ def run_quant_research(
 
     # ---- Data-limit escalation (before any gate, so every gate sees ONE frame)
     # Bars needed *before* feature warm-up eats into them: the fold design
-    # (min_train + 2*embargo + val + 5*folds usable samples) plus the feature
-    # warm-up (60 bars), the horizon and a 10-bar safety margin. With the
-    # default 180/40/5/5 design that is 255 + 5 + 30 + 10 = 300 bars, which a
-    # 365-bar CoinGecko demo frame clears with room to spare.
+    # (min_train + 2*embargo + val + n_folds*horizon usable samples) plus the
+    # feature warm-up (~60 bars), the horizon and a 10-bar safety margin. With
+    # the default 5m design (1000/6/200/5, horizon=1) that is
+    # 1000 + 12 + 200 + 5 + 1 + 30 + 10 = 1258 bars, which the default 2500-bar
+    # 5m frame clears with room to spare.
     notes: List[str] = [str(n) for n in (data_notes or [])]
     required_bars = (
         config.min_train_size
         + 2 * config.embargo
         + config.val_size
-        + 5 * config.n_folds
+        + config.n_folds * config.horizon
         + config.horizon
         + config.vol_window
         + 10
@@ -800,11 +838,20 @@ def run_quant_research(
             f"(source: {_infer_market_source(market)}); the requested validation "
             f"design needs ~{required_bars} bars after feature warm-up"
         )
+        # Pick the fetcher matching the study's frequency. The 5m study must
+        # never be silently "upgraded" with daily bars — that would change the
+        # target from next-bar to multi-day and corrupt every conclusion.
+        is_5m = config.horizon == 1 and config.annualisation > 1000
+        fetcher = get_research_5m_frame if is_5m else get_research_market_frame
         extended = None
-        try:
-            extended = get_research_market_frame(asset, lookback_days=1500, vs_currency="usd")
-        except Exception:  # noqa: BLE001
-            extended = None
+        if fetcher is not None:
+            try:
+                if is_5m:
+                    extended = fetcher(asset, limit=max(2500, int(len(market) * 1.5)))
+                else:
+                    extended = fetcher(asset, lookback_days=1500, vs_currency="usd")
+            except Exception:  # noqa: BLE001
+                extended = None
         if extended is not None and len(extended) > len(market):
             notes.append(
                 f"escalated to {len(extended)} bars from {_infer_market_source(extended)}"
@@ -827,7 +874,8 @@ def run_quant_research(
         "run_id": run_id,
         "asset": asset,
         "generated_at": started.isoformat(),
-        "horizon_days": config.horizon,
+        "horizon_bars": config.horizon,
+        "horizon_days": config.horizon,  # deprecated alias: value is bar count, not days
         "data_cutoff": str(market.index.max().date()) if not market.empty else None,
         "data_version": data_version,
         "config": config.to_dict(),
@@ -945,13 +993,16 @@ def run_quant_research(
         "prediction_timestamp": forecast["prediction_timestamp"],
         "expected_return": forecast["expected_return"],
         "expected_return_bps": forecast["expected_return_bps"],
-        "horizon_days": forecast["horizon_days"],
+        "horizon_bars": forecast["horizon_bars"],
+        "horizon_days": forecast["horizon_days"],  # deprecated alias
         "direction": forecast["direction"],
         "raw_signal": forecast["raw_signal"],
         "signal": forecast["signal"],
+        "signal_rule": forecast["signal_rule"],
         "signal_threshold": forecast["signal_threshold"],
         "signal_suppressed_by_threshold": forecast["signal_suppressed_by_threshold"],
         "conviction": forecast["conviction"],
+        "conviction_scale": forecast["conviction_scale"],
         "uncertainty": forecast["uncertainty"],
         "model": forecast["model"],
     }
@@ -1027,7 +1078,7 @@ def _validity_verdict(
         ),
         "rank_ic_positive": (
             f"out-of-sample rank IC {ic:.3f} is not positive: the model does not rank "
-            "5-day returns better than chance"
+            "returns better than chance at this horizon"
         ),
         "evidence_of_skill": (
             f"no statistically significant skill: directional accuracy {dir_acc:.3f} "
@@ -1093,7 +1144,8 @@ def render_markdown(result: ResearchResult) -> str:
     if pred:
         lines.append("## Forecast")
         lines.append(
-            f"- Expected {r['horizon_days']}-day return: **{pred['expected_return_bps']:.1f} bps** "
+            f"- Expected next-bar return (horizon={r.get('horizon_bars', r.get('horizon_days'))} bars): "
+            f"**{pred['expected_return_bps']:.1f} bps** "
             f"({pred['direction']})"
         )
         lines.append(f"- Signal: **{pred['signal']:+d}** (threshold {pred['signal_threshold']*1e4:.0f} bps, "
