@@ -1,9 +1,10 @@
 """Chronological, purged walk-forward cross-validation.
 
-The 5-day target means consecutive samples overlap: the label observed at ``t``
-is only realised at ``t + 5``. If a training sample sits within ``horizon``
-samples of the test block, its label is computed from prices that belong to the
-test period — a textbook leak that inflates out-of-sample performance.
+Targets overlap for ``horizon`` bars (5 on the legacy daily study, 1 on the
+5-minute study): the label observed at ``t`` is only realised at ``t + horizon``.
+If a training sample sits within ``horizon`` samples of the test block, its label
+is computed from prices that belong to the test period — a textbook leak that
+inflates out-of-sample performance.
 
 Layout produced for every fold (``=`` sample kept, ``.`` sample purged)::
 
@@ -69,11 +70,15 @@ def purged_walk_forward(
     min_train = config.min_train_size
 
     first_test = min_train + h + val_size + h
-    if n_samples - first_test < config.n_folds * 5:
+    # Each test block must hold at least one full horizon of labels. This was a
+    # hard-coded 5 on the daily study (horizon=5); on the 5m study horizon=1 so
+    # a one-bar test block is a valid, non-overlapping out-of-sample observation.
+    min_test = config.horizon
+    if n_samples - first_test < config.n_folds * min_test:
         raise ValueError(
-            f"Need at least {first_test + config.n_folds * 5} samples for "
+            f"Need at least {first_test + config.n_folds * min_test} samples for "
             f"{config.n_folds} folds (min_train={min_train}, val={val_size}, "
-            f"embargo={h}); got {n_samples}."
+            f"embargo={h}, horizon={min_test}); got {n_samples}."
         )
 
     block = (n_samples - first_test) // config.n_folds
@@ -81,7 +86,7 @@ def purged_walk_forward(
     for k in range(config.n_folds):
         test_start = first_test + k * block
         test_end = n_samples if k == config.n_folds - 1 else test_start + block
-        if test_end - test_start < 5:
+        if test_end - test_start < min_test:
             continue
 
         val_end = test_start - h            # exclusive
