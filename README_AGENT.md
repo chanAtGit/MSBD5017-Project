@@ -1,7 +1,8 @@
 # MSBD5017 Blockchain-Native Crypto Research Agent — Integrated Final Build
 
 This repository combines the team's latest Quant tools with Yiming's Agent integration layer.
-The target assets are **BTC, ETH and SOL** and the primary research target is **5-day forward return**.
+The target assets are **BTC, ETH and SOL** and the primary research target is the
+**next five-minute bar return**.
 
 ## What is implemented
 
@@ -12,7 +13,7 @@ User/CLI asset request
       ↓
 Planner selects next tool
       ↓
-Fetch market data (CoinGecko Demo or cached CSV)
+Fetch market data (Binance public 5m klines or offline CSV)
       ↓
 Best-effort on-chain loader (curated CSV; optional DEX API)
       ↓
@@ -21,10 +22,12 @@ Validate data
 Quant Tool
   - point-in-time features
   - purged walk-forward validation
-  - Ridge baseline / enhanced model when on-chain data exists
+  - price-only Ridge baseline / enhanced model when on-chain data exists
   - OOS MAE / RMSE / directional accuracy / Rank IC
   - validation-selected signal threshold
-  - conviction score
+  - on-chain decision gate: enhanced signals are used only after statistically
+    supported chronological OOS improvement
+  - validation-selected no-trade threshold and conviction score
       ↓
 Interpretation
   - deterministic fallback by default
@@ -50,13 +53,23 @@ Available tools include `fetch_market_data`, `fetch_onchain_data`, `validate_dat
 
 ## Current project status
 
-- CoinGecko 365 daily bars: supported.
-- Default Quant design: `min_train=180`, `val=40`, `embargo=5`, `n_folds=5`.
-- 365 raw daily bars typically produce 300 usable samples; Gate B requires 255.
+- Binance public five-minute bars: default live market source; no API key required.
+- Provider protection: disk cache, 500-bar request pages and exponential
+  backoff for throttled or transient requests.
+- Default Quant design: `horizon=1` bar, `min_train=1000`, `val=200`,
+  `embargo=6`, `n_folds=5`.
+- The default 12000-bar request is roughly 42 days and is evaluated with purged,
+  chronological walk-forward folds.
 - Market-only baseline: fully runnable.
-- Enhanced on-chain model: runnable **when real on-chain series are supplied**. The shared teammate snapshot still does not contain curated exchange-flow/stablecoin/whale history, so the agent correctly marks the incremental on-chain question as unavailable instead of fabricating data.
+- Enhanced on-chain model: runnable **when real on-chain series are supplied**.
+  It is compared against the price-only baseline on the same OOS timestamps.
+  The enhanced model becomes the live decision model only when the DM test and
+  block-bootstrap intervals support lower MAE and higher directional accuracy;
+  otherwise the agent falls back to the price baseline.
 - LLM interpretation: optional OpenRouter adapter + deterministic fallback.
 - Blockchain: local audit hashing is always available; real EVM submission is opt-in and never fabricates a tx hash.
+- Trading boundary: the agent writes signals and backtest artifacts for review;
+  it never places live orders.
 
 ## Python version
 
@@ -72,7 +85,8 @@ python3 -m pip install -r requirements.txt
 
 Keep your existing `.env`. Never commit it.
 
-Minimum live-data configuration:
+The default Binance five-minute market source requires no key. CoinGecko is
+optional for the legacy daily path and DEX enrichment:
 
 ```env
 COINGECKO_API_KEY=...
@@ -96,18 +110,22 @@ EVM_CHAIN_ID=11155111
 
 ## Run the Agent
 
-### Use existing cached CoinGecko CSV
+### Use an offline five-minute CSV
 
 ```bash
-python3 -m agent.runner bitcoin --offline
-python3 -m agent.runner ethereum --offline
-python3 -m agent.runner solana --offline
+python3 -m agent.runner bitcoin --offline --market-csv data/raw/binance/bitcoin_5m.csv
 ```
 
-### Fetch fresh CoinGecko data
+### Fetch fresh Binance five-minute bars
 
 ```bash
 python3 -m agent.runner bitcoin
+```
+
+Legacy daily/five-day mode remains explicit:
+
+```bash
+python3 -m agent.runner bitcoin --frequency 1d
 ```
 
 
@@ -174,7 +192,7 @@ The user's real BTC/ETH/SOL run produced repeated sklearn `matmul` overflow warn
 2. rejects NaN/Inf at model entry;
 3. clips only pathological magnitudes (`|x| > 1e6`) before scaling;
 4. standardises inside each training fold;
-5. uses Ridge's iterative `lsqr` solver instead of a less stable normal-equation path.
+5. uses Ridge's SVD solver instead of a less stable normal-equation path.
 
 The safety transform is inside the fold pipeline and does not use test/future information.
 
@@ -184,15 +202,9 @@ The safety transform is inside the fold pipeline and does not use test/future in
 python3 -m pytest -q
 ```
 
-The integrated build currently passes **42 tests**, including leakage guards, Quant contracts, 365-bar sample sufficiency, Agent-to-audit integration, LLM-failure fallback, goal-driven tool selection, LLM-plan allow-list/dependency validation, market-only routing, on-chain-only routing, and pathological numerical-input safety.
-
-For a network-free demo:
-
-```bash
-python3 examples/demo_end_to_end_offline.py
-```
-
-This runs synthetic market data through Quant → interpretation → audit hash and demonstrates the complete planner trace without pretending to submit a blockchain transaction.
+Tests cover leakage guards, five-minute target semantics, chronological
+walk-forward evaluation, the on-chain decision gate, Agent-to-audit integration,
+goal-driven tool selection and market-only fallback.
 
 ## Important design boundary
 
