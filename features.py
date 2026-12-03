@@ -1,4 +1,8 @@
-"""Feature engineering for the 5-day forward-return study.
+"""Feature engineering for the next-bar (5-minute) forward-return study.
+
+Column names keep their legacy ``_1d`` / ``_30d`` suffixes (bar counts) for
+backwards compatibility: on the 5m frame ``px_ret_1d`` is a 1-bar log return,
+not a one-day one. The suffix therefore denotes a number of bars, not days.
 
 Design rules (these are what make the baseline-vs-enhanced comparison credible):
 
@@ -83,7 +87,7 @@ def realised_vol(log_returns: pd.Series, window: int, annualisation: int = 365) 
 # Market / price features
 # --------------------------------------------------------------------------- #
 def build_price_features(df: pd.DataFrame, annualisation: int = 365) -> pd.DataFrame:
-    """Market-only feature block (``px_*``). ``df`` must be daily, ascending."""
+    """Market-only feature block (``px_*``). ``df`` must be a bar frame (daily or 5m), ascending."""
     price = df["prices"].astype(float)
     out = pd.DataFrame(index=df.index)
 
@@ -259,11 +263,11 @@ class Panel:
     Attributes
     ----------
     X, y, meta:
-        Rows where every feature **and** the 5-day target are observed. These
+        Rows where every feature **and** the next-bar target are observed. These
         are the only rows used for fitting / evaluation.
     X_full, meta_full:
         Rows where the features are observed but the target may still be
-        missing (the most recent ``horizon`` days). This is what a live forecast
+        missing (the most recent ``horizon`` bars). This is what a live forecast
         is produced from — dropping them would make it impossible to predict
         "today".
     onchain_inputs:
