@@ -18,10 +18,10 @@ from .state import AgentState
 
 
 TOOL_DESCRIPTIONS: Dict[str, str] = {
-    "fetch_market_data": "Fetch historical/current daily market data for the requested crypto asset.",
+    "fetch_market_data": "Fetch chronological market bars; the default research path uses Binance five-minute bars.",
     "fetch_onchain_data": "Fetch available on-chain/DEX observations; missing data is reported, never fabricated.",
     "validate_data": "Validate market data quality before quantitative modeling.",
-    "run_quant": "Run the deterministic Quant research workflow, including walk-forward evaluation and a 5-day forecast.",
+    "run_quant": "Run chronological walk-forward evaluation and forecast the next five-minute bar by default.",
     "interpret": "Explain an existing Quant result; never recompute numerical outputs.",
     "create_audit": "Create a canonical research audit record and SHA-256 hash locally.",
     "submit_audit": "Submit the audit hash to a configured EVM testnet contract. This is only allowed when explicitly requested.",

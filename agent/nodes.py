@@ -167,12 +167,23 @@ def deterministic_interpretation(record: Dict[str, Any]) -> Dict[str, Any]:
     metrics = (evidence.get("model_comparison") or {}).get(primary_name) or {}
     validity = record.get("model_validity", {}).get("conditions", {})
     caveats = list(validity.get("caveats", []))
+    incremental = evidence.get("incremental_value") or {}
     direction = pred.get("direction", "unavailable")
     signal = pred.get("signal")
     action = {1: "long signal", 0: "flat / no-trade", -1: "short signal"}.get(signal, "no actionable signal")
+    is_five_minute = (
+        pred.get("horizon_bars") == 1
+        and (record.get("config") or {}).get("annualisation", 0) > 1000
+    )
+    horizon_label = "next 5-minute bar" if is_five_minute else f"next {pred.get('horizon_bars', pred.get('horizon_days', 5))} bars"
+    if incremental.get("available") and not incremental.get("decision_use_approved"):
+        caveats.append(
+            "On-chain features were tested but did not pass the out-of-sample decision gate; "
+            "the live signal uses the price-only baseline."
+        )
     return {
         "mode": "deterministic_fallback",
-        "headline": f"{record.get('asset')} {pred.get('horizon_days', 5)}-day forecast: {direction}",
+        "headline": f"{record.get('asset')} {horizon_label} forecast: {direction}",
         "thesis": f"Quant model direction is {direction}; validation-selected action is {action}.",
         "expected_return": pred.get("expected_return"),
         "conviction": pred.get("conviction"),
@@ -182,6 +193,8 @@ def deterministic_interpretation(record: Dict[str, Any]) -> Dict[str, Any]:
             f"OOS directional accuracy={metrics.get('dir_accuracy')}",
             f"OOS rank IC={metrics.get('rank_ic')}",
             f"OOS observations={metrics.get('n_obs')}",
+            f"On-chain incremental verdict={incremental.get('verdict', 'unavailable')}",
+            f"On-chain decision use approved={incremental.get('decision_use_approved', False)}",
         ],
         "caveats": caveats,
         "action": action,
