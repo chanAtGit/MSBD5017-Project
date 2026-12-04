@@ -11,13 +11,13 @@ from crypto_quant.onchain import OnchainBundle
 
 
 class SyntheticMarketProvider:
-    def __init__(self, n: int = 650):
+    def __init__(self, n: int = 1500):
         self.n = n
 
     def fetch_market_data(self, asset: str, prediction_timestamp=None):
         rng = np.random.default_rng(42)
-        idx = pd.date_range("2024-01-01", periods=self.n, freq="D")
-        price = 100 * np.exp(np.cumsum(rng.normal(0.0004, 0.02, self.n)))
+        idx = pd.date_range("2024-01-01", periods=self.n, freq="5min")
+        price = 100 * np.exp(np.cumsum(rng.normal(0.0, 0.0004, self.n)))
         frame = pd.DataFrame(
             {
                 "prices": price,
@@ -27,6 +27,19 @@ class SyntheticMarketProvider:
             index=idx,
         )
         return frame
+
+
+def test_binance_five_minute_provider_uses_quant_fetcher(monkeypatch):
+    from agent.adapters import BinanceFiveMinuteMarketDataProvider
+    import crypto_quant.data_collection as data_collection
+
+    frame = SyntheticMarketProvider(40).fetch_market_data("bitcoin")
+    monkeypatch.setattr(data_collection, "get_research_5m_frame", lambda *a, **k: frame)
+
+    result = BinanceFiveMinuteMarketDataProvider(limit=40, use_cache=False).fetch_market_data("BTC")
+    assert len(result) == 40
+    assert result.index.to_series().diff().dropna().median() == pd.Timedelta(minutes=5)
+    assert result.attrs["market_source"] == "binance_5m_klines"
 
 
 class EmptyOnchain:
