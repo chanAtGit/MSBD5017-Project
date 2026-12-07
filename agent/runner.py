@@ -8,7 +8,6 @@ from dotenv import load_dotenv
 
 from .adapters import (
     BestEffortOnchainProvider,
-    BinanceFiveMinuteMarketDataProvider,
     CoinGeckoMarketDataProvider,
     CsvMarketDataProvider,
     EmptyOnchainProvider,
@@ -131,12 +130,9 @@ def resolve_interpreter():
 def _parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="MSBD5017 blockchain-native crypto research agent")
     p.add_argument("asset", help="BTC/ETH/SOL or bitcoin/ethereum/solana")
-    p.add_argument("--prediction-timestamp", default=None, help="Optional historical cutoff, e.g. 2026-11-17T12:30:00Z")
+    p.add_argument("--prediction-timestamp", default=None, help="Optional historical cutoff, e.g. 2026-11-17")
     p.add_argument("--request", "--goal", dest="user_request", default="", help="Natural-language research goal; the planner selects the required tools")
-    p.add_argument("--frequency", choices=("5m", "1d"), default="5m", help="Market-bar frequency; 5m is the project default")
-    p.add_argument("--bars", type=int, default=12000, help="Number of live five-minute Binance bars to fetch")
-    p.add_argument("--market-csv", default=None, help="Offline CSV/Parquet path; may include {asset}")
-    p.add_argument("--offline", action="store_true", help="Use a local market CSV/Parquet and make no market-data API request")
+    p.add_argument("--offline", action="store_true", help="Use cached data/raw/coingecko CSV instead of calling CoinGecko")
     p.add_argument("--llm", action="store_true", help="Use the configured DeepSeek/OpenRouter interpretation provider; otherwise deterministic fallback")
     p.add_argument("--llm-planner", action="store_true", help="Backward-compatible flag; LLM planning is already the default when DeepSeek/OpenRouter is configured")
     p.add_argument("--rule-planner", action="store_true", help="Force deterministic rule-based planning instead of the default LLM-first planner")
@@ -154,14 +150,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     asset = canonical_asset(args.asset)
 
     if args.offline:
-        default_csv = (
-            project_root / "data" / "raw" / "binance" / "{asset}_5m.csv"
-            if args.frequency == "5m"
-            else project_root / "data" / "raw" / "coingecko" / "{asset}_daily_365d.csv"
+        market_provider = CsvMarketDataProvider(
+            str(project_root / "data" / "raw" / "coingecko" / "{asset}_daily_365d.csv")
         )
-        market_provider = CsvMarketDataProvider(str(args.market_csv or default_csv))
-    elif args.frequency == "5m":
-        market_provider = BinanceFiveMinuteMarketDataProvider(limit=args.bars, use_cache=True)
     else:
         market_provider = CoinGeckoMarketDataProvider(
             days=365,
@@ -189,31 +180,13 @@ def main(argv: Optional[list[str]] = None) -> int:
         market_provider=market_provider,
         onchain_provider=onchain_provider,
         blockchain_submitter=blockchain,
-        auto_escalate_market_history=not args.offline,
     )
-
-    if args.frequency == "5m":
-        # One bar is five minutes. Threshold gating keeps tiny noisy forecasts
-        # flat instead of turning every sign change into a trade-like signal.
-        research_config = {"horizon": 1, "use_signal_threshold": True}
-    else:
-        research_config = {
-            "horizon": 5,
-            "embargo": 5,
-            "min_train_size": 180,
-            "val_size": 40,
-            "annualisation": 365,
-            "onchain_ffill_limit": 2,
-            "conviction_scale": 1.0,
-            "use_signal_threshold": True,
-        }
 
     state = run_agent(
         asset,
         tools,
         prediction_timestamp=args.prediction_timestamp,
         interpreter=interpreter,
-        research_config=research_config,
         user_request=args.user_request,
         submit_audit=args.submit_audit,
         allow_onchain=not args.no_onchain,
@@ -227,12 +200,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     print(f"Asset: {asset}")
     print(f"Goal: {state.get('goal_type')}")
     print(f"Planner mode: {state.get('planner_mode')}")
+    print(f"Planner strategy: {state.get('planner_strategy')}")
+    print(f"Planner calls: {state.get('planner_calls')}")
     print(f"Selected tools: {state.get('selected_tools')}")
     print(f"Agent status: {state.get('execution_status')}")
     print(f"Quant status: {record.get('execution_status')}")
     print(f"Prediction validity: {record.get('prediction_validity')}")
-    horizon_label = "next 5-minute bar" if args.frequency == "5m" else "next 5 days"
-    print(f"Expected return ({horizon_label}): {pred.get('expected_return')}")
+    print(f"Expected 5-day return: {pred.get('expected_return')}")
     print(f"Direction / signal / conviction: {pred.get('direction')} / {pred.get('signal')} / {pred.get('conviction')}")
     print(f"Interpretation mode: {(state.get('interpretation') or {}).get('mode')}")
     print(f"Audit status: {(state.get('audit_status') or {}).get('status')}")

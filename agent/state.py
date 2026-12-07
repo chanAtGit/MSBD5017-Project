@@ -18,7 +18,13 @@ class AgentState(TypedDict, total=False):
     selected_tools: List[str]
     completed_steps: List[str]
     planner_mode: str
+    planner_strategy: str
+    planner_calls: int
+    max_planner_calls: int
+    planner_history: List[Dict[str, Any]]
     plan_reason: str
+    last_tool: Optional[str]
+    tool_history: List[Dict[str, Any]]
 
     market_data: Any
     onchain_bundle: Any
@@ -53,7 +59,13 @@ def new_state(asset: str, **overrides: Any) -> AgentState:
         "selected_tools": [],
         "completed_steps": [],
         "planner_mode": "",
+        "planner_strategy": "",
+        "planner_calls": 0,
+        "max_planner_calls": 12,
+        "planner_history": [],
         "plan_reason": "",
+        "last_tool": None,
+        "tool_history": [],
         "data_status": {},
         "market_summary": {},
         "onchain_summary": {},

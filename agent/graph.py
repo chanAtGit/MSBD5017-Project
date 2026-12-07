@@ -29,12 +29,12 @@ def build_graph(
     interpreter: Optional[InterpretFn] = None,
     tool_planner: Optional[Callable[[AgentState], Dict]] = None,
 ):
-    """Build a goal-driven LangGraph agent with conditional tool routing.
+    """Build a goal-driven LangGraph agent with an observe -> re-plan loop.
 
-    The planner selects a minimal tool sequence from the user's request. Each
-    completed tool returns to the planner, which selects the next remaining step.
-    An optional LLM planner may propose the sequence; its output is allow-listed
-    and dependency-checked before any tool executes.
+    With a DeepSeek/OpenRouter planner, every completed tool returns to the
+    planner and triggers a fresh LLM decision using the updated state. The LLM
+    chooses one next tool (or FINISH), while allow-list/dependency guardrails
+    constrain execution. Rule-based mode keeps the legacy one-shot plan.
     """
     try:
         from langgraph.graph import END, START, StateGraph
