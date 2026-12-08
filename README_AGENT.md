@@ -91,13 +91,13 @@ DEEPSEEK_MODEL=deepseek-flash
 # OPENROUTER_MODEL=provider/model-slug
 ```
 
-Optional EVM testnet anchoring:
+Optional EVM testnet anchoring (for chainlab):
 
 ```env
-EVM_RPC_URL=...
-EVM_PRIVATE_KEY=0x...
-AUDIT_CONTRACT_ADDRESS=0x...
-EVM_CHAIN_ID=11155111
+EVM_RPC_URL=https://testnet.chainlab.fun
+EVM_PRIVATE_KEY=0x... (use your own private key)
+AUDIT_CONTRACT_ADDRESS=0x0x2321e8745f1f5b380EB884e0A763Cf137d31b043
+EVM_CHAIN_ID=31337
 ```
 
 ## Run the Agent

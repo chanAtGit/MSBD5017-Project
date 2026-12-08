@@ -1,0 +1,49 @@
+{
+  "_format": "hh3-sol-build-info-1",
+  "id": "solc-0_8_39-5c4c0ff60c38655937b4dc9193e2fa6e41c18962",
+  "solcVersion": "0.8.39",
+  "solcLongVersion": "0.8.39+commit.ce47f2c8",
+  "compilerType": "solc",
+  "toolVersions": {
+    "hardhat": "3.24.0"
+  },
+  "userSourceNameMap": {
+    "contracts/ResearchAudit.sol": "project/contracts/ResearchAudit.sol"
+  },
+  "input": {
+    "language": "Solidity",
+    "settings": {
+      "evmVersion": "osaka",
+      "optimizer": {
+        "enabled": true,
+        "runs": 200
+      },
+      "outputSelection": {
+        "*": {
+          "": [
+            "ast"
+          ],
+          "*": [
+            "abi",
+            "evm.bytecode.linkReferences",
+            "evm.bytecode.object",
+            "evm.bytecode.opcodes",
+            "evm.bytecode.sourceMap",
+            "evm.deployedBytecode.immutableReferences",
+            "evm.deployedBytecode.linkReferences",
+            "evm.deployedBytecode.object",
+            "evm.deployedBytecode.opcodes",
+            "evm.deployedBytecode.sourceMap",
+            "evm.methodIdentifiers"
+          ]
+        }
+      },
+      "remappings": []
+    },
+    "sources": {
+      "project/contracts/ResearchAudit.sol": {
+        "content": "// SPDX-License-Identifier: UNLICENSED\r\npragma solidity ^0.8.39;\r\n\r\ncontract ResearchAudit {\r\n    struct AuditRecord {\r\n        bytes32 recordHash;\r\n        address submitter;\r\n        uint64 timestamp;\r\n        string asset;\r\n        string runId;\r\n    }\r\n\r\n    address public owner;\r\n    mapping(address => bool) public authorizedSubmitters;\r\n\r\n    mapping(bytes32 => AuditRecord) private _records;\r\n    mapping(bytes32 => bool) private _exists;\r\n    bytes32[] private _recordHashes;\r\n\r\n    event AuditAnchored(\r\n        bytes32 indexed recordHash,\r\n        address indexed submitter,\r\n        uint64 timestamp,\r\n        string asset,\r\n        string runId\r\n    );\r\n    event SubmitterAuthorizationUpdated(address indexed account, bool allowed);\r\n    event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);\r\n\r\n    error NotOwner();\r\n    error NotAuthorizedSubmitter();\r\n    error ZeroAddress();\r\n    error ZeroRecordHash();\r\n    error DuplicateRecordHash(bytes32 recordHash);\r\n    error IndexOutOfBounds(uint256 index, uint256 length);\r\n\r\n    modifier onlyOwner() {\r\n        if (msg.sender != owner) revert NotOwner();\r\n        _;\r\n    }\r\n\r\n    modifier onlyAuthorized() {\r\n        if (msg.sender != owner && !authorizedSubmitters[msg.sender]) {\r\n            revert NotAuthorizedSubmitter();\r\n        }\r\n        _;\r\n    }\r\n\r\n    constructor(address initialSubmitter) {\r\n        owner = msg.sender;\r\n        emit OwnershipTransferred(address(0), msg.sender);\r\n\r\n        if (initialSubmitter != address(0)) {\r\n            authorizedSubmitters[initialSubmitter] = true;\r\n            emit SubmitterAuthorizationUpdated(initialSubmitter, true);\r\n        }\r\n    }\r\n\r\n    function transferOwnership(address newOwner) external onlyOwner {\r\n        if (newOwner == address(0)) revert ZeroAddress();\r\n        emit OwnershipTransferred(owner, newOwner);\r\n        owner = newOwner;\r\n    }\r\n\r\n    function setAuthorizedSubmitter(address account, bool allowed) external onlyOwner {\r\n        if (account == address(0)) revert ZeroAddress();\r\n        authorizedSubmitters[account] = allowed;\r\n        emit SubmitterAuthorizationUpdated(account, allowed);\r\n    }\r\n\r\n    function anchor(\r\n        bytes32 recordHash,\r\n        string calldata asset,\r\n        string calldata runId\r\n    ) external onlyAuthorized {\r\n        if (recordHash == bytes32(0)) revert ZeroRecordHash();\r\n        if (_exists[recordHash]) revert DuplicateRecordHash(recordHash);\r\n\r\n        uint64 ts = uint64(block.timestamp);\r\n        _exists[recordHash] = true;\r\n        _recordHashes.push(recordHash);\r\n        _records[recordHash] = AuditRecord({\r\n            recordHash: recordHash,\r\n            submitter: msg.sender,\r\n            timestamp: ts,\r\n            asset: asset,\r\n            runId: runId\r\n        });\r\n\r\n        emit AuditAnchored(recordHash, msg.sender, ts, asset, runId);\r\n    }\r\n\r\n    function anchorBatch(\r\n        bytes32[] calldata recordHashes, \r\n        string[] calldata assets, \r\n        string[] calldata runIds\r\n    ) external onlyAuthorized{\r\n        require(\r\n            recordHashes.length == assets.length && assets.length == runIds.length,\r\n            \"Array lengths must be the same.\"\r\n        );\r\n\r\n        for (uint i = 0; i < recordHashes.length; i++){\r\n            uint64 ts = uint64(block.timestamp);\r\n            if (recordHashes[i] == bytes32(0) || _exists[recordHashes[i]]) {\r\n                continue; //skip invalid entries\r\n            }\r\n\r\n            _exists[recordHashes[i]] = true;\r\n            _recordHashes.push(recordHashes[i]);\r\n            _records[recordHashes[i]] = AuditRecord({\r\n                recordHash: recordHashes[i],\r\n                submitter: msg.sender,\r\n                timestamp: ts,\r\n                asset: assets[i],\r\n                runId: runIds[i]\r\n            });\r\n\r\n            emit AuditAnchored(recordHashes[i], msg.sender, ts, assets[i], runIds[i]);\r\n        }\r\n    }\r\n\r\n    function getRecord(bytes32 recordHash) external view returns (AuditRecord memory) {\r\n        return _records[recordHash];\r\n    }\r\n\r\n    function isAnchored(bytes32 recordHash) external view returns (bool) {\r\n        return _exists[recordHash];\r\n    }\r\n\r\n    function totalAnchored() external view returns (uint256) {\r\n        return _recordHashes.length;\r\n    }\r\n\r\n    function getRecordHashAt(uint256 index) external view returns (bytes32) {\r\n        if (index >= _recordHashes.length) {\r\n            revert IndexOutOfBounds(index, _recordHashes.length);\r\n        }\r\n        return _recordHashes[index];\r\n    }\r\n}"
+      }
+    }
+  }
+}

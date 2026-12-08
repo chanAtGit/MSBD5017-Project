@@ -51,3 +51,4 @@ columns are present. Report the chronological out-of-sample comparison and the
 decision gate in the generated research record. A rejected gate means that the
 current data do not establish additional predictive value beyond price.
 
+## If you want to test the smart contract, check out the README in the hardhat folder.
