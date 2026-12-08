@@ -31,7 +31,19 @@ import numpy as np
 import pandas as pd
 
 from .config import SUPPORTED_ASSETS, QuantConfig
-from .data_collection import get_research_market_frame
+
+# Optional data-source escalation. The data team's acquisition layer may only
+# ship CoinGecko SDK wrappers (no Binance fetchers). The quant tools still work
+# on a caller-supplied frame, so keep these imports soft.
+try:
+    from .data_collection import get_research_5m_frame
+except ImportError:  # pragma: no cover - depends on the teammate's data module
+    get_research_5m_frame = None
+try:
+    from .data_collection import get_research_market_frame
+except ImportError:  # pragma: no cover - depends on the teammate's data module
+    get_research_market_frame = None
+
 from .features import Panel, build_dataset, feature_group_map
 from .metrics import (
     diebold_mariano,
@@ -268,7 +280,15 @@ def _infer_market_source(frame: pd.DataFrame) -> str:
 def check_sample_sufficiency(panel: Panel, config: QuantConfig) -> Dict[str, Any]:
     """Is there enough history for training + OOS + regime analysis? (§1.2.3 Gate B)"""
     n = len(panel.X)
-    required = config.min_train_size + 2 * config.embargo + config.val_size + 5 * config.n_folds
+    # Each fold costs one horizon-sized out-of-sample test block. Use the
+    # configured horizon (1 bar on the 5m study, 5 on the legacy daily frame)
+    # rather than a hard-coded 5 — they coincided only on the daily study.
+    required = (
+        config.min_train_size
+        + 2 * config.embargo
+        + config.val_size
+        + config.n_folds * config.horizon
+    )
 
     reasons: List[str] = []
     if n < required:
@@ -428,6 +448,45 @@ def _daily_returns_on(run: ModelRun) -> pd.Series:
     return prices.pct_change().fillna(0.0)
 
 
+def onchain_decision_gate(incremental: Mapping[str, Any]) -> Dict[str, Any]:
+    """Allow on-chain features into the live signal only after OOS evidence.
+
+    The enhanced model must lower chronological out-of-sample MAE and improve
+    directional accuracy with 95% block-bootstrap intervals that exclude zero.
+    Otherwise the live decision falls back to the price-only baseline. This
+    prevents the presence of on-chain columns from automatically being treated
+    as useful signal.
+    """
+    if not incremental.get("available"):
+        return {"approved": False, "reason": "on-chain model unavailable"}
+
+    mae = incremental.get("bootstrap_mae") or {}
+    direction = incremental.get("bootstrap_dir_accuracy") or {}
+    mae_supported = (
+        float(incremental.get("delta_mae_bps", 0.0)) < 0.0
+        and float(mae.get("ci_high", float("inf"))) < 0.0
+    )
+    direction_supported = (
+        float(incremental.get("delta_dir_accuracy", 0.0)) > 0.0
+        and float(direction.get("ci_low", float("-inf"))) > 0.0
+    )
+    dm_supported = bool(incremental.get("significant_at_5pct"))
+
+    approved = bool(mae_supported and direction_supported and dm_supported)
+    if approved:
+        reason = "enhanced model improves OOS error and direction with statistical support"
+    else:
+        failed = []
+        if not dm_supported:
+            failed.append("DM test is not significant at 5%")
+        if not mae_supported:
+            failed.append("MAE improvement is not supported by its 95% block-bootstrap interval")
+        if not direction_supported:
+            failed.append("directional-accuracy improvement is not supported by its 95% block-bootstrap interval")
+        reason = "; ".join(failed)
+    return {"approved": approved, "reason": reason}
+
+
 def evaluate_model(run: ModelRun, config: QuantConfig) -> Dict[str, Any]:
     """Metrics, incremental value, regimes, signal and backtest for a run."""
     metrics = {
@@ -470,6 +529,10 @@ def evaluate_model(run: ModelRun, config: QuantConfig) -> Dict[str, Any]:
             }
         )
 
+    decision_gate = onchain_decision_gate(incremental)
+    incremental["decision_use_approved"] = decision_gate["approved"]
+    incremental["decision_gate_reason"] = decision_gate["reason"]
+
     # ---- volatility regimes ------------------------------------------------
     labels = regime_labels(
         run.panel.meta_full["realised_vol"].reindex(run.oos_dates),
@@ -482,7 +545,10 @@ def evaluate_model(run: ModelRun, config: QuantConfig) -> Dict[str, Any]:
     incremental_regime = _incremental_by_regime(regime_table)
 
     # ---- signal & conviction on the primary model --------------------------
-    primary = ENHANCED if run.enhanced_available else BASELINE
+    # On-chain features do not become the decision model merely because they
+    # exist. They must first beat the price-only baseline on chronological OOS
+    # evidence; otherwise use the safer baseline for the live signal.
+    primary = ENHANCED if decision_gate["approved"] else BASELINE
     val_index = run.panel.X.index[np.concatenate([f.val for f in run.folds])]
     threshold_info = select_threshold(
         pd.Series(run.val_pred[primary], index=val_index),
@@ -494,9 +560,16 @@ def evaluate_model(run: ModelRun, config: QuantConfig) -> Dict[str, Any]:
     )
 
     pred_series = pd.Series(run.oos_pred[primary], index=run.oos_dates)
-    signal = infer_signal(pred_series, threshold_info["threshold"])
+    if config.use_signal_threshold:
+        signal = infer_signal(pred_series, threshold_info["threshold"])
+        signal_rule = "validation_threshold_gated"
+    else:
+        signal = infer_signal(pred_series, 0.0)  # strict sign(pred); NaN stays NaN
+        signal_rule = "raw_forecast_direction"
     daily_vol = run.panel.meta_full["ewma_vol"].reindex(run.oos_dates).ffill()
-    conviction = conviction_score(pred_series, daily_vol, horizon=config.horizon)
+    conviction = conviction_score(
+        pred_series, daily_vol, horizon=config.horizon, scale=config.conviction_scale
+    )
 
     returns = _daily_returns_on(run)
     strategy = backtest(returns, signal, horizon=config.horizon, cost_bps=config.cost_bps, annualisation=config.annualisation)
@@ -510,7 +583,7 @@ def evaluate_model(run: ModelRun, config: QuantConfig) -> Dict[str, Any]:
         "incremental": incremental,
         "regime_table": regime_table,
         "incremental_by_regime": incremental_regime,
-        "signal": {**threshold_info, "stats": signal_stats},
+        "signal": {**threshold_info, "rule_applied": signal_rule, "stats": signal_stats},
         "strategy": {"strategy": strategy, "buy_and_hold": benchmark},
     }
 
@@ -573,7 +646,13 @@ def predict_latest(
     if n < config.min_train_size + config.val_size + h:
         raise ValueError("Not enough history to refit a final model.")
 
-    model_name = model_name or (ENHANCED if run.enhanced_available else BASELINE)
+    # Use the same evidence-gated primary model chosen during evaluation.  The
+    # mere presence of on-chain columns must never switch the live forecast to
+    # the enhanced model after its OOS comparison failed the decision gate.
+    evaluated_primary = evaluation.get("primary_model") if evaluation else None
+    model_name = model_name or evaluated_primary or (
+        ENHANCED if run.enhanced_available else BASELINE
+    )
     columns = run.feature_sets[model_name]
     X = panel.X[columns]
     y = panel.y.to_numpy(dtype=float)
@@ -611,13 +690,20 @@ def predict_latest(
         pd.Series([prediction], index=x_last.index),
         daily_vol_series,
         horizon=config.horizon,
+        scale=config.conviction_scale,
     )
     conv_value = float(conviction.iloc[0]) if np.isfinite(conviction.iloc[0]) else 0.0
 
     threshold = 0.0
     if evaluation and "signal" in evaluation:
         threshold = float(evaluation["signal"].get("threshold") or 0.0)
-    signal_value = int(infer_signal(pd.Series([prediction], index=x_last.index), threshold).iloc[0])
+    one_pred = pd.Series([prediction], index=x_last.index)
+    if config.use_signal_threshold:
+        signal_value = int(infer_signal(one_pred, threshold).iloc[0])
+        signal_rule = "validation_threshold_gated"
+    else:
+        signal_value = int(infer_signal(one_pred, 0.0).iloc[0])
+        signal_rule = "raw_forecast_direction"
 
     drivers = _top_drivers(final, x_last, panel, config)
     risk = risk_indicators(panel.meta_full["price"].dropna())
@@ -626,13 +712,16 @@ def predict_latest(
         "prediction_timestamp": pd.Timestamp(x_last.index[-1]).isoformat(),
         "expected_return": prediction,
         "expected_return_bps": prediction * 1e4,
-        "horizon_days": config.horizon,
+        "horizon_bars": config.horizon,
+        "horizon_days": config.horizon,  # deprecated alias: value is bar count, not days
         "direction": "up" if prediction > 0 else ("down" if prediction < 0 else "flat"),
         "raw_signal": int(np.sign(prediction)),
         "signal": signal_value,
+        "signal_rule": signal_rule,
         "signal_threshold": threshold,
         "signal_suppressed_by_threshold": bool(int(np.sign(prediction)) != signal_value),
         "conviction": conv_value,
+        "conviction_scale": config.conviction_scale,
         "uncertainty": {
             "method": "out_of_sample_residual_std",
             "residual_std": sigma,
@@ -731,7 +820,7 @@ def run_quant_research(
     Parameters
     ----------
     market:
-        Daily frame (``prices`` required; ``market_caps`` / ``total_volumes`` /
+        Chronological bar frame (``prices`` required; ``market_caps`` / ``total_volumes`` /
         ``high`` / ``low`` optional).
     asset:
         CoinGecko asset id, used for validation and labelling.
@@ -745,20 +834,20 @@ def run_quant_research(
         ``insufficient_sample`` record. The agent's Gate B decision uses the
         record, so the default is ``False``.
     market_source:
-        Where ``market`` came from (e.g. ``binance_daily_klines`` or
-        ``coingecko_demo_market_chart``). Recorded in ``data_quality`` so a
-        365-day demo-tier limitation is visible in the artefact itself.
+        Where ``market`` came from (e.g. ``binance_5m_klines`` or
+        ``coingecko_demo_market_chart``). Recorded in ``data_quality`` so the
+        demo-tier history limit is visible in the artefact itself.
         When ``None``, inferred from the frame via :func:`_infer_market_source`.
     data_notes:
         Provenance notes from the acquisition layer (source escalations,
         caller-supplied frames). Recorded verbatim in ``data_quality``. Notes
         produced by the automatic escalation below are appended automatically.
     auto_escalate:
-        When ``True`` (default) and the supplied frame is clearly too short for
-        the requested validation design (e.g. the CoinGecko demo tier's ~365
-        daily bars), try *once* to replace it with multi-year Binance daily
-        data. The frame is replaced, never mixed, and every step is disclosed
-        in ``data_quality.data_notes``. Set to ``False`` for pure in-memory /
+        When ``True`` (default) and the supplied frame is too short for the
+        requested validation design, try *once* to replace it with multi-year
+        matching-frequency Binance data. The frame is replaced, never mixed,
+        and every step is disclosed in
+        ``data_quality.data_notes``. Set to ``False`` for pure in-memory /
         synthetic studies (tests, offline demos).
     allow_fold_reduction:
         Opt-in escape hatch for short histories. When ``True`` and the sample
@@ -778,14 +867,17 @@ def run_quant_research(
 
     # ---- Data-limit escalation (before any gate, so every gate sees ONE frame)
     # Bars needed *before* feature warm-up eats into them: the fold design
-    # (min_train + 2*embargo + val + 5*folds usable samples) plus the feature
-    # windows (~65 bars of warm-up on a 365-day CoinGecko frame).
+    # (min_train + 2*embargo + val + n_folds*horizon usable samples) plus the
+    # feature warm-up (~60 bars), the horizon and a 10-bar safety margin. With
+    # the default 5m design (1000/6/200/5, horizon=1) that is
+    # 1000 + 12 + 200 + 5 + 1 + 30 + 10 = 1258 bars, which the default 2500-bar
+    # 5m frame clears with room to spare.
     notes: List[str] = [str(n) for n in (data_notes or [])]
     required_bars = (
         config.min_train_size
         + 2 * config.embargo
         + config.val_size
-        + 5 * config.n_folds
+        + config.n_folds * config.horizon
         + config.horizon
         + config.vol_window
         + 10
@@ -796,11 +888,20 @@ def run_quant_research(
             f"(source: {_infer_market_source(market)}); the requested validation "
             f"design needs ~{required_bars} bars after feature warm-up"
         )
+        # Pick the fetcher matching the study's frequency. The 5m study must
+        # never be silently "upgraded" with daily bars — that would change the
+        # target from next-bar to multi-day and corrupt every conclusion.
+        is_5m = config.horizon == 1 and config.annualisation > 1000
+        fetcher = get_research_5m_frame if is_5m else get_research_market_frame
         extended = None
-        try:
-            extended = get_research_market_frame(asset, lookback_days=1500, vs_currency="usd")
-        except Exception:  # noqa: BLE001
-            extended = None
+        if fetcher is not None:
+            try:
+                if is_5m:
+                    extended = fetcher(asset, limit=max(12000, int(len(market) * 1.5)))
+                else:
+                    extended = fetcher(asset, lookback_days=1500, vs_currency="usd")
+            except Exception:  # noqa: BLE001
+                extended = None
         if extended is not None and len(extended) > len(market):
             notes.append(
                 f"escalated to {len(extended)} bars from {_infer_market_source(extended)}"
@@ -823,7 +924,8 @@ def run_quant_research(
         "run_id": run_id,
         "asset": asset,
         "generated_at": started.isoformat(),
-        "horizon_days": config.horizon,
+        "horizon_bars": config.horizon,
+        "horizon_days": config.horizon,  # deprecated alias: value is bar count, not days
         "data_cutoff": str(market.index.max().date()) if not market.empty else None,
         "data_version": data_version,
         "config": config.to_dict(),
@@ -878,11 +980,12 @@ def run_quant_research(
     }
 
     # ---- Sample-aware fold reduction (opt-in, always disclosed) ------------
-    # Short histories (e.g. the CoinGecko demo tier's ~365 daily bars) cannot
-    # fit the default fold design. Instead of silently relaxing the validation
-    # parameters, lower *only* the fold count to the largest feasible value and
-    # disclose the adjustment in the record. min_train_size / val_size /
-    # embargo are never touched, so per-fold statistical quality is unchanged.
+    # Histories shorter than the fold design (e.g. a ~330-bar frame, or a
+    # 365-bar frame once several days are missing) cannot fit the default fold
+    # count. Instead of silently relaxing the validation parameters, lower
+    # *only* the fold count to the largest feasible value and disclose the
+    # adjustment in the record. min_train_size / val_size / embargo are never
+    # touched, so per-fold statistical quality is unchanged.
     fold_adjustment = None
     sample_short = any("usable samples" in reason for reason in sufficiency.get("reasons", []))
     if (
@@ -940,13 +1043,16 @@ def run_quant_research(
         "prediction_timestamp": forecast["prediction_timestamp"],
         "expected_return": forecast["expected_return"],
         "expected_return_bps": forecast["expected_return_bps"],
-        "horizon_days": forecast["horizon_days"],
+        "horizon_bars": forecast["horizon_bars"],
+        "horizon_days": forecast["horizon_days"],  # deprecated alias
         "direction": forecast["direction"],
         "raw_signal": forecast["raw_signal"],
         "signal": forecast["signal"],
+        "signal_rule": forecast["signal_rule"],
         "signal_threshold": forecast["signal_threshold"],
         "signal_suppressed_by_threshold": forecast["signal_suppressed_by_threshold"],
         "conviction": forecast["conviction"],
+        "conviction_scale": forecast["conviction_scale"],
         "uncertainty": forecast["uncertainty"],
         "model": forecast["model"],
     }
@@ -1022,7 +1128,7 @@ def _validity_verdict(
         ),
         "rank_ic_positive": (
             f"out-of-sample rank IC {ic:.3f} is not positive: the model does not rank "
-            "5-day returns better than chance"
+            "returns better than chance at this horizon"
         ),
         "evidence_of_skill": (
             f"no statistically significant skill: directional accuracy {dir_acc:.3f} "
@@ -1080,7 +1186,7 @@ def render_markdown(result: ResearchResult) -> str:
                  f"*prediction validity* **{r.get('prediction_validity', 'n/a')}**")
     lines.append("")
     dq = r.get("data_quality") or {}
-    lines.append(f"**Data**: {dq.get('rows')} daily rows, {dq.get('start')} → {dq.get('end')}, "
+    lines.append(f"**Data**: {dq.get('rows')} chronological bars, {dq.get('start')} → {dq.get('end')}, "
                  f"status `{dq.get('status')}`")
     lines.append("")
 
@@ -1088,7 +1194,8 @@ def render_markdown(result: ResearchResult) -> str:
     if pred:
         lines.append("## Forecast")
         lines.append(
-            f"- Expected {r['horizon_days']}-day return: **{pred['expected_return_bps']:.1f} bps** "
+            f"- Expected next-bar return (horizon={r.get('horizon_bars', r.get('horizon_days'))} bars): "
+            f"**{pred['expected_return_bps']:.1f} bps** "
             f"({pred['direction']})"
         )
         lines.append(f"- Signal: **{pred['signal']:+d}** (threshold {pred['signal_threshold']*1e4:.0f} bps, "

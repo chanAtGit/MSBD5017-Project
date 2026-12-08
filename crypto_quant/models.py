@@ -24,15 +24,37 @@ import pandas as pd
 from sklearn.ensemble import GradientBoostingRegressor
 from sklearn.linear_model import Ridge
 from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import StandardScaler
+from sklearn.preprocessing import FunctionTransformer, StandardScaler
 
 from .config import QuantConfig
+
+
+_FEATURE_CLIP = 1e6
+
+
+def _sanitise_numeric(values: Any) -> np.ndarray:
+    """Replace non-finite/extreme inputs before scaling.
+
+    Genuine market features are many orders of magnitude below this bound.  The
+    guard prevents malformed provider data from overflowing the scaler or ridge
+    normal equations while keeping the estimator deterministic.
+    """
+    array = np.asarray(values, dtype=float)
+    array = np.nan_to_num(
+        array,
+        nan=0.0,
+        posinf=_FEATURE_CLIP,
+        neginf=-_FEATURE_CLIP,
+    )
+    return np.clip(array, -_FEATURE_CLIP, _FEATURE_CLIP)
 
 
 def make_estimator(config: QuantConfig, alpha: float = 1.0) -> Pipeline:
     """Build an unfitted, scaling-inclusive estimator."""
     if config.model_type == "ridge":
-        model: Any = Ridge(alpha=alpha, random_state=None)
+        # SVD is stable for the strongly correlated rolling features in this
+        # small research design and avoids normal-equation overflow.
+        model: Any = Ridge(alpha=alpha, solver="svd", random_state=None)
     elif config.model_type == "gbm":
         params = {
             "n_estimators": 200,
@@ -46,7 +68,13 @@ def make_estimator(config: QuantConfig, alpha: float = 1.0) -> Pipeline:
         model = GradientBoostingRegressor(**params)
     else:  # pragma: no cover - guarded in config
         raise ValueError(f"Unknown model_type {config.model_type!r}")
-    return Pipeline([("scaler", StandardScaler()), ("model", model)])
+    return Pipeline(
+        [
+            ("sanitiser", FunctionTransformer(_sanitise_numeric, validate=False)),
+            ("scaler", StandardScaler()),
+            ("model", model),
+        ]
+    )
 
 
 @dataclass
@@ -129,7 +157,8 @@ def ridge_contributions(fitted: Pipeline, X_row: pd.DataFrame) -> pd.Series:
     model = fitted.named_steps["model"]
     if not isinstance(model, Ridge):
         raise TypeError("ridge_contributions expects a Ridge estimator")
-    z = scaler.transform(X_row)
+    sanitiser: FunctionTransformer = fitted.named_steps["sanitiser"]
+    z = scaler.transform(sanitiser.transform(X_row))
     coefs = np.asarray(model.coef_).ravel()
     contrib = z * coefs
     return pd.Series(contrib.ravel(), index=X_row.columns, name="contribution")

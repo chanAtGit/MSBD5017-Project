@@ -25,6 +25,7 @@ def render_agent_report(state: Mapping[str, Any]) -> str:
     pred = record.get("prediction") or {}
     ev = record.get("quantitative_evidence") or {}
     models = ev.get("model_comparison") or {}
+    incremental = ev.get("incremental_value") or {}
     primary_name = ev.get("primary_model")
     primary = models.get(primary_name) or models.get("baseline") or {}
     interpretation = state.get("interpretation") or {}
@@ -70,6 +71,15 @@ def render_agent_report(state: Mapping[str, Any]) -> str:
         lines.append("")
 
     if record:
+        is_five_minute = (
+            pred.get("horizon_bars") == 1
+            and (record.get("config") or {}).get("annualisation", 0) > 1000
+        )
+        forecast_label = (
+            "next 5-minute bar"
+            if is_five_minute
+            else f"next {pred.get('horizon_bars', pred.get('horizon_days', 5))} bars"
+        )
         lines.extend([
             f"- Quant execution: **{record.get('execution_status', 'unknown')}**",
             f"- Prediction validity: **{record.get('prediction_validity', 'unknown')}**",
@@ -77,7 +87,7 @@ def render_agent_report(state: Mapping[str, Any]) -> str:
             "",
             "## Forecast",
             "",
-            f"- Expected {pred.get('horizon_days', 5)}-day return: **{_pct(pred.get('expected_return'))}**",
+            f"- Expected return ({forecast_label}): **{_pct(pred.get('expected_return'))}**",
             f"- Direction: **{pred.get('direction', 'n/a')}**",
             f"- Signal: **{pred.get('signal', 'n/a')}** (-1 short, 0 flat, +1 long)",
             f"- Conviction: **{_num(pred.get('conviction'))}** on [-1, +1]",
@@ -90,6 +100,15 @@ def render_agent_report(state: Mapping[str, Any]) -> str:
             f"- Directional accuracy: {_pct(primary.get('dir_accuracy'))}",
             f"- Rank IC: {_num(primary.get('rank_ic'))}",
             f"- OOS observations: {primary.get('n_obs', 'n/a')}",
+            "",
+            "## On-chain incremental-value test",
+            "",
+            f"- Available: {incremental.get('available', False)}",
+            f"- Verdict: **{incremental.get('verdict', 'unavailable')}**",
+            f"- Directional-accuracy change: {_pct(incremental.get('delta_dir_accuracy'))}",
+            f"- MAE change: {_num(incremental.get('delta_mae_bps'), 2)} bps (enhanced − baseline)",
+            f"- Approved for live decision: **{incremental.get('decision_use_approved', False)}**",
+            f"- Decision gate: {incremental.get('decision_gate_reason', 'on-chain comparison unavailable')}",
             "",
             "## Agent interpretation",
             "",

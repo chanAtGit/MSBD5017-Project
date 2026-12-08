@@ -392,3 +392,135 @@ def test_deepseek_planner_response_is_used_as_llm_plan(monkeypatch):
     assert captured["url"] == "https://api.deepseek.com/chat/completions"
     assert captured["payload"]["response_format"] == {"type": "json_object"}
     assert captured["payload"]["thinking"] == {"type": "disabled"}
+
+
+def test_iterative_planner_is_called_after_every_tool_result():
+    from agent.planner import FINISH
+
+    class AdaptivePlanner:
+        def __init__(self):
+            self.snapshots = []
+
+        def decide_next(self, state):
+            self.snapshots.append({
+                "completed": list(state.get("completed_steps", [])),
+                "last_tool": state.get("last_tool"),
+                "has_market_summary": bool(state.get("market_summary")),
+            })
+            completed = set(state.get("completed_steps", []))
+            if "fetch_market_data" not in completed:
+                action = "fetch_market_data"
+            elif "summarize_market" not in completed:
+                action = "summarize_market"
+            else:
+                action = FINISH
+            return {"goal_type": "market_snapshot", "next_action": action, "reason": "adaptive test", "mode": "llm"}
+
+    planner = AdaptivePlanner()
+    tools = ToolRegistry(market_provider=SyntheticMarketProvider(40), onchain_provider=EmptyOnchain())
+    state = run_sequential(
+        "bitcoin",
+        tools,
+        user_request="Get the latest BTC price",
+        tool_planner=planner,
+    )
+    assert state["planner_strategy"] == "iterative_replanning"
+    assert state["planner_calls"] == 3
+    assert state["completed_steps"] == ["fetch_market_data", "summarize_market"]
+    assert planner.snapshots[0]["last_tool"] is None
+    assert planner.snapshots[1]["last_tool"] == "fetch_market_data"
+    assert planner.snapshots[2]["last_tool"] == "summarize_market"
+    assert planner.snapshots[2]["has_market_summary"] is True
+
+
+def test_iterative_next_action_dependency_guard_repairs_unsafe_quant_choice():
+    from agent.planner import validate_next_decision
+
+    state = new_state(
+        "bitcoin",
+        available_tools=["fetch_market_data", "validate_data", "run_quant"],
+    )
+    decision = validate_next_decision(
+        {"goal_type": "forecast", "next_action": "run_quant", "reason": "forecast now"},
+        state,
+    )
+    assert decision["next_action"] == "fetch_market_data"
+    assert "guardrail correction" in decision["reason"]
+
+
+def test_iterative_planner_rejects_duplicate_tool_call():
+    import pytest
+    from agent.planner import validate_next_decision
+
+    state = new_state(
+        "bitcoin",
+        available_tools=["fetch_market_data", "summarize_market"],
+        completed_steps=["fetch_market_data"],
+    )
+    with pytest.raises(ValueError, match="repeat completed tool"):
+        validate_next_decision(
+            {"goal_type": "market_snapshot", "next_action": "fetch_market_data", "reason": "again"},
+            state,
+        )
+
+
+def test_deepseek_iterative_payload_contains_latest_observation(monkeypatch):
+    import json as _json
+    import agent.planner as planner_module
+    from agent.planner import DeepSeekToolPlanner
+
+    captured = []
+
+    class FakeResponse:
+        def __enter__(self):
+            return self
+        def __exit__(self, exc_type, exc, tb):
+            return False
+        def read(self):
+            return _json.dumps({
+                "choices": [{"message": {"content": _json.dumps({
+                    "goal_type": "market_snapshot",
+                    "next_action": "summarize_market",
+                    "reason": "Market data has been fetched; summarize it now."
+                })}}]
+            }).encode("utf-8")
+
+    def fake_urlopen(request, timeout=45):
+        captured.append(_json.loads(request.data.decode("utf-8")))
+        return FakeResponse()
+
+    monkeypatch.setattr(planner_module, "urlopen", fake_urlopen)
+    state = new_state(
+        "bitcoin",
+        user_request="What is the current BTC price?",
+        available_tools=["fetch_market_data", "summarize_market"],
+        completed_steps=["fetch_market_data"],
+        last_tool="fetch_market_data",
+        execution_status="market_data_fetched",
+    )
+    planner = DeepSeekToolPlanner(api_key="test-key", model="deepseek-flash")
+    decision = planner.decide_next(state)
+    assert decision["next_action"] == "summarize_market"
+    user_payload = _json.loads(captured[0]["messages"][1]["content"])
+    obs = user_payload["observation_after_previous_tool"]
+    assert obs["last_tool"] == "fetch_market_data"
+    assert obs["completed_steps"] == ["fetch_market_data"]
+    assert user_payload["planner_iteration"] == 1
+
+
+def test_iterative_planner_max_call_guard_stops_safely():
+    from agent.planner import make_planner_node
+
+    class NeverEndingPlanner:
+        def decide_next(self, state):
+            return {"goal_type": "x", "next_action": "fetch_market_data", "reason": "keep going", "mode": "llm"}
+
+    state = new_state(
+        "bitcoin",
+        available_tools=["fetch_market_data"],
+        planner_calls=2,
+        max_planner_calls=2,
+    )
+    out = make_planner_node(NeverEndingPlanner())(state)
+    assert out["next_action"] == "end"
+    assert "max_planner_calls=2" in out["warnings"][-1]

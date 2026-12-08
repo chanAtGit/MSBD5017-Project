@@ -38,12 +38,12 @@ Optional EVM testnet anchor
 Research report + JSON artifacts
 ```
 
-The LangGraph graph uses a central planner node with **goal-driven dynamic tool selection**. The planner first interprets the user's request, selects a minimal allow-listed tool sequence, and then re-evaluates the state after every tool. This is not a fixed linear chain: a price lookup skips Quant and blockchain tools; a market-only forecast skips on-chain retrieval; an on-chain coverage request skips Quant; a full research request selects the full workflow. Every decision is recorded in `decision_trace`.
+The LangGraph graph now uses a central planner node with **true iterative replanning**. In LLM mode, DeepSeek/OpenRouter is called before the first tool and then called again after every tool result. Each call sees the updated state and chooses exactly one next tool (or `FINISH`). This creates a real `Plan → Tool → Observe → Re-plan` loop rather than executing a tool sequence fixed at the beginning. Every decision is recorded in `decision_trace` and `planner_history`.
 
 Two planner modes are available:
 
-- `llm` (default when `OPENROUTER_API_KEY` and `OPENROUTER_MODEL` are configured): the LLM proposes the tool sequence. The proposal is validated against an allow-list and dependency rules before execution. It cannot invoke unknown tools or submit a transaction unless `--submit-audit` was explicitly supplied.
-- `rule_based` (safe fallback): used automatically when the LLM planner is unavailable/invalid, or explicitly with `--rule-planner`.
+- `llm` (default when DeepSeek or OpenRouter is configured): the LLM selects one next action after each observation. Every decision is checked against the tool allow-list, dependency rules, duplicate-call guard, maximum-step guard, and explicit blockchain authorization.
+- `rule_based` (safe fallback / A/B baseline): selects a deterministic one-shot workflow and is used when the LLM is unavailable or explicitly requested with `--rule-planner`.
 
 
 Available tools include `fetch_market_data`, `fetch_onchain_data`, `validate_data`, `run_quant`, `interpret`, `create_audit`, `submit_audit`, `summarize_market`, and `summarize_onchain`.
@@ -78,11 +78,17 @@ Minimum live-data configuration:
 COINGECKO_API_KEY=...
 ```
 
-Optional DeepSeek/OpenRouter interpretation:
+Optional DeepSeek/OpenRouter planning and interpretation:
 
 ```env
-OPENROUTER_API_KEY=...
-OPENROUTER_MODEL=provider/model-slug
+LLM_PROVIDER=deepseek
+DEEPSEEK_API_KEY=...
+DEEPSEEK_MODEL=deepseek-flash
+
+# Or use OpenRouter instead:
+# LLM_PROVIDER=openrouter
+# OPENROUTER_API_KEY=...
+# OPENROUTER_MODEL=provider/model-slug
 ```
 
 Optional EVM testnet anchoring:
@@ -130,7 +136,7 @@ python3 -m agent.runner bitcoin --offline --request "Analyze BTC with on-chain d
 python3 -m agent.runner bitcoin --offline --request "Analyze BTC" --rule-planner
 ```
 
-The selected sequence is printed at the start of each run and persisted in `agent_state.json`. The LLM planner only chooses from the allow-listed tool catalog; quantitative calculations remain deterministic. Real EVM submission remains separately opt-in with `--submit-audit`.
+The actual selected tools, planner call count, iterative strategy, and decision trace are persisted in `agent_state.json`. In LLM mode the next action is not fixed at the start: the planner observes each tool result and replans. Quantitative calculations remain deterministic. Real EVM submission remains separately opt-in with `--submit-audit`.
 
 ### Enable LLM interpretation
 
@@ -184,7 +190,19 @@ The safety transform is inside the fold pipeline and does not use test/future in
 python3 -m pytest -q
 ```
 
-The integrated build currently passes **42 tests**, including leakage guards, Quant contracts, 365-bar sample sufficiency, Agent-to-audit integration, LLM-failure fallback, goal-driven tool selection, LLM-plan allow-list/dependency validation, market-only routing, on-chain-only routing, and pathological numerical-input safety.
+The integrated build currently passes **56 tests**, including leakage guards, Quant contracts, 365-bar sample sufficiency, Agent-to-audit integration, LLM-failure fallback, dynamic routing, iterative planner call-after-tool verification, observation handoff into the next LLM prompt, duplicate-tool prevention, dependency repair, max-loop protection, market-only/on-chain-only routing, and pathological numerical-input safety.
+
+Strict real-loop acceptance (uses your configured DeepSeek/OpenRouter key):
+
+```bash
+python3 examples/verify_iterative_replanning.py
+```
+
+A/B benchmark against the old one-shot planner:
+
+```bash
+python3 examples/benchmark_planner_ab.py
+```
 
 For a network-free demo:
 

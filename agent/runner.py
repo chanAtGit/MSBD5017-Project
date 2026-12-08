@@ -200,6 +200,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     print(f"Asset: {asset}")
     print(f"Goal: {state.get('goal_type')}")
     print(f"Planner mode: {state.get('planner_mode')}")
+    print(f"Planner strategy: {state.get('planner_strategy')}")
+    print(f"Planner calls: {state.get('planner_calls')}")
     print(f"Selected tools: {state.get('selected_tools')}")
     print(f"Agent status: {state.get('execution_status')}")
     print(f"Quant status: {record.get('execution_status')}")

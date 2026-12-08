@@ -5,7 +5,7 @@ Two important fixes relative to the original dashboard version
 1. **Centred Savitzky-Golay smoothing leaks the future.**
    ``scipy.signal.savgol_filter`` evaluates the fitted polynomial at the *centre*
    of a symmetric window, so ``smoothed[t]`` depends on prices up to
-   ``t + window_length // 2``. On a 5-day forward-return target that is direct
+   ``t + window_length // 2``. On a next-bar (5-minute) target that is direct
    look-ahead bias. :func:`smooth_data_causal` keeps the same polynomial fit but
    evaluates it at the *right edge* of a trailing window, so ``smoothed[t]`` only
    uses information available at ``t``. ``smooth_data`` is retained unchanged for
@@ -16,8 +16,9 @@ Two important fixes relative to the original dashboard version
    be reading the answer. Here volatility / trend are built from strictly lagged
    past returns.
 
-The module also resamples the hourly market chart to a UTC daily grid, which is
-the frequency the project's 5-day target is defined on.
+The module also resamples the hourly market chart to a UTC daily grid for the
+legacy daily study. For the 5-minute study the frame is already a 5m bar grid
+and is aligned as-is; the target is the next bar's return on that grid.
 """
 
 from __future__ import annotations

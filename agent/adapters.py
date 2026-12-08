@@ -16,10 +16,10 @@ from crypto_quant.onchain import OnchainBundle, get_onchain_frame
 
 class MarketDataProvider(Protocol):
     def fetch_market_data(self, asset: str, prediction_timestamp: Optional[str] = None) -> pd.DataFrame:
-        """Return DAILY market data indexed by date.
+        """Return chronological market bars indexed by timestamp.
 
         Required column: prices
-        Optional columns: market_caps, total_volumes, high, low
+        Optional columns: market_caps, total_volumes, open, high, low, n_trades
         """
         ...
 
@@ -44,6 +44,36 @@ def canonical_asset(asset: str) -> str:
     if key not in ASSET_ALIASES:
         raise ValueError(f"Unsupported asset {asset!r}; use BTC/ETH/SOL or bitcoin/ethereum/solana")
     return ASSET_ALIASES[key]
+
+
+@dataclass
+class BinanceFiveMinuteMarketDataProvider:
+    """Fetch the Quant team's five-minute Binance research frame.
+
+    The returned frame contains chronological 5m OHLCV bars. With the Quant
+    default ``horizon=1``, the prediction target is the next five-minute bar's
+    return, not a one-day return.
+    """
+
+    limit: int = 12000
+    use_cache: bool = True
+
+    def fetch_market_data(self, asset: str, prediction_timestamp: Optional[str] = None) -> pd.DataFrame:
+        from crypto_quant.data_collection import get_research_5m_frame
+
+        asset = canonical_asset(asset)
+        frame = get_research_5m_frame(asset, limit=self.limit, use_cache=self.use_cache)
+        frame = normalise_market_frame(frame, prediction_timestamp=prediction_timestamp)
+        if len(frame) > 1:
+            spacing = frame.index.to_series().diff().dropna().median()
+            if spacing != pd.Timedelta(minutes=5):
+                raise ValueError(f"Expected 5-minute market bars, got median spacing {spacing}")
+        frame.attrs["market_source"] = "binance_5m_klines"
+        frame.attrs["bar_frequency"] = "5min"
+        frame.attrs["data_notes"] = [
+            f"Fetched {len(frame)} chronological five-minute bars from Binance public klines."
+        ]
+        return frame
 
 
 def _coingecko_request(endpoint: str, params: dict[str, Any]) -> Any:
@@ -148,7 +178,7 @@ class CoinGeckoMarketDataProvider:
 
 @dataclass
 class CsvMarketDataProvider:
-    """Stable integration adapter for teammate-produced daily CSV/Parquet files."""
+    """Stable adapter for teammate-produced market CSV/Parquet files."""
 
     path_template: str
 
@@ -161,7 +191,7 @@ class CsvMarketDataProvider:
             df = pd.read_parquet(path)
         else:
             df = pd.read_csv(path)
-        frame = normalise_daily_market_frame(df, prediction_timestamp=prediction_timestamp)
+        frame = normalise_market_frame(df, prediction_timestamp=prediction_timestamp)
         frame.attrs["market_source"] = "local_csv_or_parquet"
         frame.attrs["data_notes"] = [f"Loaded from {path}"]
         return frame
@@ -201,7 +231,7 @@ class BestEffortOnchainProvider:
         )
 
 
-def normalise_daily_market_frame(df: pd.DataFrame, prediction_timestamp: Optional[str] = None) -> pd.DataFrame:
+def normalise_market_frame(df: pd.DataFrame, prediction_timestamp: Optional[str] = None) -> pd.DataFrame:
     frame = df.copy()
 
     if not isinstance(frame.index, pd.DatetimeIndex):
@@ -223,7 +253,10 @@ def normalise_daily_market_frame(df: pd.DataFrame, prediction_timestamp: Optiona
     if "prices" not in frame.columns:
         raise ValueError("Market frame requires a 'prices' column")
 
-    keep = [c for c in ["prices", "market_caps", "total_volumes", "high", "low"] if c in frame.columns]
+    keep = [
+        c for c in ["prices", "market_caps", "total_volumes", "open", "high", "low", "n_trades"]
+        if c in frame.columns
+    ]
     frame = frame[keep].sort_index()
     frame = frame[~frame.index.duplicated(keep="last")]
     frame = frame.apply(pd.to_numeric, errors="coerce")
@@ -236,3 +269,8 @@ def normalise_daily_market_frame(df: pd.DataFrame, prediction_timestamp: Optiona
         frame = frame.loc[frame.index <= cutoff]
 
     return frame
+
+
+def normalise_daily_market_frame(df: pd.DataFrame, prediction_timestamp: Optional[str] = None) -> pd.DataFrame:
+    """Backward-compatible alias for older daily-data callers."""
+    return normalise_market_frame(df, prediction_timestamp=prediction_timestamp)

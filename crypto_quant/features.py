@@ -1,4 +1,8 @@
-"""Feature engineering for the 5-day forward-return study.
+"""Feature engineering for the next-bar (5-minute) forward-return study.
+
+Column names keep their legacy ``_1d`` / ``_30d`` suffixes (bar counts) for
+backwards compatibility: on the 5m frame ``px_ret_1d`` is a 1-bar log return,
+not a one-day one. The suffix therefore denotes a number of bars, not days.
 
 Design rules (these are what make the baseline-vs-enhanced comparison credible):
 
@@ -14,7 +18,8 @@ Design rules (these are what make the baseline-vs-enhanced comparison credible):
   same rows, otherwise the performance difference would be confounded by
   different samples.
 
-Target: ``y_t = P_{t+h} / P_t - 1`` with ``h = 5`` (project definition 1.3.1).
+Target: ``y_t = P_{t+h} / P_t - 1``. The default five-minute study uses
+``h = 1`` (the next five-minute bar); the legacy daily study can pass ``h = 5``.
 """
 
 from __future__ import annotations
@@ -83,7 +88,7 @@ def realised_vol(log_returns: pd.Series, window: int, annualisation: int = 365) 
 # Market / price features
 # --------------------------------------------------------------------------- #
 def build_price_features(df: pd.DataFrame, annualisation: int = 365) -> pd.DataFrame:
-    """Market-only feature block (``px_*``). ``df`` must be daily, ascending."""
+    """Market-only feature block (``px_*``). ``df`` must be a bar frame (daily or 5m), ascending."""
     price = df["prices"].astype(float)
     out = pd.DataFrame(index=df.index)
 
@@ -154,7 +159,7 @@ def build_price_features(df: pd.DataFrame, annualisation: int = 365) -> pd.DataF
 def build_onchain_features(df: pd.DataFrame, market: pd.DataFrame) -> Tuple[pd.DataFrame, List[str]]:
     """On-chain feature block (``oc_*``).
 
-    ``df`` holds the canonical daily on-chain columns (:data:`ONCHAIN_INPUTS`);
+    ``df`` holds canonical timestamped on-chain columns (:data:`ONCHAIN_INPUTS`);
     ``market`` provides price / market cap / volume for normalisation.
     Returns the feature frame and the list of inputs that were actually used.
     """
@@ -259,11 +264,11 @@ class Panel:
     Attributes
     ----------
     X, y, meta:
-        Rows where every feature **and** the 5-day target are observed. These
+        Rows where every feature **and** the next-bar target are observed. These
         are the only rows used for fitting / evaluation.
     X_full, meta_full:
         Rows where the features are observed but the target may still be
-        missing (the most recent ``horizon`` days). This is what a live forecast
+        missing (the most recent ``horizon`` bars). This is what a live forecast
         is produced from — dropping them would make it impossible to predict
         "today".
     onchain_inputs:
@@ -295,11 +300,14 @@ def build_dataset(
     Parameters
     ----------
     market:
-        Daily frame from :func:`crypto_quant.preprocessing.get_dataframe_with_pipeline`
-        (or any frame with ``prices``, optionally ``market_caps`` /
+        Chronological bar frame with ``prices``, optionally ``market_caps`` /
         ``total_volumes`` / ``high`` / ``low``).
     onchain:
-        Daily on-chain frame indexed by date with any of :data:`ONCHAIN_INPUTS`.
+        Timestamped on-chain frame with any of :data:`ONCHAIN_INPUTS`. Features
+        are first computed at the source's own frequency and only then aligned
+        forward to market bars. This preserves the meaning of a 7-observation
+        change for daily series instead of accidentally treating it as 35
+        minutes after reindexing to a five-minute grid.
     """
     market = market.sort_index()
     price_feats = build_price_features(market, annualisation=annualisation)
@@ -308,11 +316,16 @@ def build_dataset(
     if onchain is not None and not onchain.empty:
         oc = onchain.copy()
         oc.index = pd.to_datetime(oc.index)
-        oc = oc.sort_index().reindex(market.index)
-        # Limited forward fill only: stale macro series are acceptable for a
-        # couple of days, beyond that the row is treated as missing.
-        oc = oc.ffill(limit=onchain_ffill_limit)
-        oc_feats, used = build_onchain_features(oc, market)
+        oc = oc.sort_index()
+        # Build changes/rolling statistics at the source frequency. For the
+        # usual daily on-chain inputs, a 7-period feature therefore remains a
+        # seven-day feature. The market normalisers are causal as-of joins.
+        market_at_oc = market.reindex(oc.index, method="ffill")
+        source_feats, used = build_onchain_features(oc, market_at_oc)
+        # Now align the already-computed features to the faster market grid.
+        # Limited forward fill prevents old daily observations from silently
+        # remaining active after the configured freshness window.
+        oc_feats = source_feats.reindex(market.index).ffill(limit=onchain_ffill_limit)
     else:
         oc_feats = pd.DataFrame(index=market.index)
 

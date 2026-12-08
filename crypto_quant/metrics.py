@@ -5,11 +5,11 @@ including the case where on-chain features add nothing. Two consequences for the
 implementation:
 
 * Point estimates are never reported alone. The incremental comparison carries a
-  Diebold-Mariano test with a HAC correction for the overlapping 5-day targets,
+  Diebold-Mariano test with a HAC correction for overlapping multi-bar targets,
   plus a moving-block bootstrap interval — otherwise a 0.3bp MAE improvement
   would be indistinguishable from noise.
 * Regime labels come from *expanding* quantiles of realised volatility, shifted
-  by one day. Using full-sample terciles would have leaked the future
+  by one bar. Using full-sample terciles would have leaked the future
   distribution of volatility into the label.
 """
 
@@ -35,8 +35,8 @@ def regression_metrics(
     All errors are additionally reported in basis points, which is the unit a
     crypto trader actually reasons in (1bp = 1e-4 of return).
 
-    ``overlap`` is the target horizon. Consecutive 5-day labels share four days
-    of price path, so they are *not* independent observations; the effective
+    ``overlap`` is the target horizon. Consecutive multi-bar labels share price
+    path, so they are *not* independent observations; the effective
     sample size is roughly ``n / overlap``. The directional-accuracy p-value is
     therefore computed on the effective sample size — using ``n`` would report a
     50-day edge as overwhelmingly significant.

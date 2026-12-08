@@ -5,7 +5,7 @@ Layers (each one independently testable):
 ``data_collection``  CoinGecko market + DEX endpoints, caching, retries
 ``onchain``          CSV / API on-chain providers with provenance
 ``preprocessing``    causal smoothing, daily alignment, leakage-free pipeline
-``features``         ``px_*`` / ``oc_*`` feature blocks + 5-day forward target
+``features``         ``px_*`` / ``oc_*`` feature blocks + next-bar (5-minute) forward target
 ``validation``       purged expanding walk-forward folds
 ``models``           Ridge (primary) / GBM with fold-local scaling
 ``metrics``          MAE / RMSE / directional accuracy / IC, DM test, regimes

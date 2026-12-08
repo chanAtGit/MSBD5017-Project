@@ -5,14 +5,14 @@ Three outputs the project asks for (§1.4.4) live here:
 * **directional signal** in ``{-1, 0, +1}`` — derived from the point forecast with
   a threshold, and the threshold is chosen on *validation* forecasts only.
 * **conviction score** in ``[-1, +1]`` — a forecast expressed in units of its own
-  expected 5-day dispersion, squashed with ``tanh``. It answers "how large is
+  expected horizon-bar dispersion, squashed with ``tanh``. It answers "how large is
   this forecast relative to normal noise?" rather than "is it positive?".
 * **risk indicators** — realised vol, drawdown, exposure, turnover and the
   strategy statistics required by §1.3.4 (cumulative return, Sharpe, max
   drawdown, turnover, transaction costs).
 
-The backtest is deliberately naive and overlapping: a signal raised at ``t`` is
-held for ``horizon`` days, so the daily position is the mean of the still-live
+The backtest is deliberately simple and overlapping: a signal raised at ``t`` is
+held for ``horizon`` bars, so the position is the mean of the still-live
 signals. It ignores funding, slippage beyond the flat bps charge, and market
 impact — all of which is stated in the research record rather than hidden.
 """
@@ -31,11 +31,19 @@ EPS = 1e-12
 # Signal & conviction
 # --------------------------------------------------------------------------- #
 def infer_signal(prediction: pd.Series, threshold: float = 0.0) -> pd.Series:
-    """Map a return forecast to ``{-1, 0, +1}`` using an absolute threshold."""
+    """Map a return forecast to ``{-1, 0, +1}`` using an absolute threshold.
+
+    The comparisons are strict. With ``>=`` / ``<=`` and ``threshold = 0`` a
+    forecast of exactly zero satisfies both branches, and the short branch
+    overwrites the long one — turning "no view" into a short position while
+    ``np.sign(0) = 0`` elsewhere in the record says flat. Strict inequalities
+    keep ``infer_signal`` consistent with the raw signal.
+    """
     pred = pd.Series(prediction).astype(float)
+    cut = abs(float(threshold))
     signal = pd.Series(0.0, index=pred.index)
-    signal[pred >= abs(threshold)] = 1.0
-    signal[pred <= -abs(threshold)] = -1.0
+    signal[pred > cut] = 1.0
+    signal[pred < -cut] = -1.0
     signal[pred.isna()] = np.nan
     return signal
 
@@ -46,13 +54,13 @@ def conviction_score(
     horizon: int = 5,
     scale: float = 1.0,
 ) -> pd.Series:
-    """Map a forecast to ``[-1, +1]`` in units of its own 5-day dispersion.
+    """Map a forecast to ``[-1, +1]`` in units of its own horizon-bar dispersion.
 
     ``conviction = tanh( pred / (scale * sigma_daily * sqrt(horizon)) )``
 
-    where ``sigma_daily`` is the trailing annualised-free daily volatility
+    where ``sigma_daily`` is the trailing annualised-free per-bar volatility
     (EWMA / realised, supplied by the caller). A forecast equal to one standard
-    deviation of the 5-day move therefore scores ``tanh(1) = 0.76``; forecasts
+    deviation of the horizon-bar move therefore scores ``tanh(1) = 0.76``; forecasts
     larger than ~2 sigma saturate near +/-1. This makes the score comparable
     across assets and across volatility regimes, which a raw predicted return
     is not.
@@ -75,7 +83,7 @@ def select_threshold(
 ) -> Dict[str, object]:
     """Choose the signal threshold on validation data only.
 
-    Objective: the Sharpe of the *per-signal* signed 5-day return, i.e. on the
+    Objective: the Sharpe of the *per-signal* signed horizon-bar return, i.e. on the
     days where the model actually trades,
 
         ``sharpe = mean(s * y) / std(s * y) * sqrt(annualisation / horizon)``
@@ -180,14 +188,19 @@ def backtest(
 ) -> Dict[str, float]:
     """Overlapping-hold strategy statistics.
 
-    ``position_t = mean(signal_{t-h .. t-1})`` — each signal lives ``h`` days and
-    the book averages the overlapping positions (no look-ahead: today's return is
-    never traded by today's signal).
+    ``position_t = (1/h) * sum(signal_{t-h .. t-1})`` — each signal lives ``h``
+    bars and the book averages the overlapping positions (no look-ahead: the
+    current bar's return is never traded by the current bar's signal).
+
+    The division is by the *fixed* window length ``h``, not by the number of
+    signals currently alive. Using ``rolling(...).mean()`` would divide by
+    ``min(t, h)`` and therefore scale the first ``h-1`` days of every fold up to
+    ``h`` times too large — a small but real distortion of the equity curve.
     """
     ret = pd.Series(daily_returns).astype(float)
     sig = pd.Series(signal).astype(float).reindex(ret.index).fillna(0.0)
 
-    position = sig.shift(1).rolling(horizon, min_periods=1).mean().fillna(0.0)
+    position = (sig.shift(1).rolling(horizon, min_periods=1).sum() / horizon).fillna(0.0)
     gross = position * ret
     turnover = position.diff().abs().fillna(position.abs())
     cost = turnover * (cost_bps / 1e4)

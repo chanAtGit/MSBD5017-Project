@@ -265,10 +265,23 @@ def make_fetch_data_node(tools: ToolRegistry):
 
 
 def track_completed_step(action: str, node: Callable[[AgentState], Dict[str, Any]]):
-    """Wrap a graph node so the planner can choose the next uncompleted tool."""
+    """Wrap a tool node and expose its result to the next planner iteration.
+
+    ``last_tool`` and ``tool_history`` make the observe -> re-plan loop explicit
+    without storing large raw DataFrames in the trace.
+    """
     def tracked(state: AgentState) -> Dict[str, Any]:
         update = node(state)
-        if update.get("execution_status") in {
+        status = update.get("execution_status")
+        history = list(state.get("tool_history", []))
+        history.append({
+            "tool": action,
+            "execution_status": status,
+            "output_keys": sorted(k for k in update.keys() if k not in {"market_data", "onchain_bundle", "quant_result"}),
+        })
+        update["last_tool"] = action
+        update["tool_history"] = history
+        if status in {
             "data_fetch_failed", "data_quality_failed", "quant_failed", "insufficient_sample", "audit_record_failed"
         }:
             return update

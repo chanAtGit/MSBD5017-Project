@@ -40,6 +40,7 @@ class ToolRegistry:
     market_provider: MarketDataProvider
     onchain_provider: OnchainDataProvider = field(default_factory=EmptyOnchainProvider)
     blockchain_submitter: BlockchainSubmitter = field(default_factory=DisabledBlockchainSubmitter)
+    auto_escalate_market_history: bool = True
 
     def fetch_market_data(self, asset: str, prediction_timestamp: Optional[str] = None) -> pd.DataFrame:
         return self.market_provider.fetch_market_data(asset, prediction_timestamp)
@@ -59,7 +60,7 @@ class ToolRegistry:
             config=config,
             market_source=market.attrs.get("market_source"),
             data_notes=market.attrs.get("data_notes") or None,
-            auto_escalate=False,
+            auto_escalate=self.auto_escalate_market_history,
         )
 
     def create_audit_record(self, research_record: Dict[str, Any], interpretation: Dict[str, Any]) -> Dict[str, Any]:
